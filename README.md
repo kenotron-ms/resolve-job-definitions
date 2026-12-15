@@ -13,6 +13,8 @@ the public file location. This fragment shows the binding fields only.
 job:
   id: summary-a
   fixed_params: [delivery_mode, actor_delivery_policy, repo_url]
+  params:
+    branch: main
   definition_source:
     repository: https://github.com/kenotron-ms/resolve-job-definitions
     path: jobs/repository-summary.md
@@ -29,42 +31,19 @@ The trigger is imported when the binding revision is saved. Change the
 binding explicitly to change timing or execution scope. The service checks
 project permissions separately.
 
-## Bind shared instructions to a parameter
+## Customize a job
 
-The files in [instructions](instructions/) are plain instruction text.
-They can be shared independently of a complete job definition.
+Keep the task in the shared file. In the example above, `branch: main`
+selects the workspace branch for this job. Another job can supply a
+different branch. Omit the key to follow the shared value. Each binding
+parameter replaces one whole value, including a list or an object.
+The file can omit the ID, trigger or inputs supplied by the binding.
 
-On a Resolve service supporting `job.instruction_sources`, each local job binding
-selects its resolver and an existing string parameter from that resolver's schema.
-Bind that parameter to the same public file. This fragment is not a complete or
-importable definition:
-
-```yaml
-instruction_sources:
-  goal_condition:
-    repository: https://github.com/kenotron-ms/resolve-job-definitions
-    path: instructions/repository-summary.md
-```
-
-`ref` defaults to `main`; no manual commit pin is required. The named parameter is
-replaced with the entire literal file. The local job definition retains resolver,
-trigger/schedule, identities, access and enabled/archive state. The text grants no
-publication or repository authority. Variable rendering is a separate capability.
-
-Validate the complete local document with the selected service's
-`POST /api/projects/{project_id}/job-definitions/validate` or Smart Tool
-`job-definition-validate`, then use the resolver's supported preparation/preflight.
-Inspect the effective parameters and `instruction_source_snapshots` in the service
-response. Validation is separate from saving, enabling and execution.
-
-New occurrences refresh `main` and retain its resolved commit, path, exact content
-and SHA-256. Editing this file updates future occurrences of both bindings.
-Existing occurrences and retries keep the earlier selected content. Occurrence
-history exposes the selection; definition revision reads retain the reference.
-An unavailable or invalid source rejects a new occurrence rather than executing
-an inline placeholder or silently using an old copy. Old inline definitions keep
-their maintained interfaces. Source support requires the corresponding platform
-release; publication of this template alone does not establish deployed support.
+Check the combined job with `job-definition-validate` and the resolver's
+preparation interface. Inspect `configuration.params` and
+`configuration.definition_source_snapshot` before saving. An invalid or
+unavailable source rejects new work. The service must support the binding
+fields you use.
 
 ## Contributing
 

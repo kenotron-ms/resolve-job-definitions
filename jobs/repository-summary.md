@@ -10,7 +10,7 @@ job:
     workspace_repo: kenotron-ms/resolve-job-definitions
     branch: main
     task: |
-      Read README.md and the files in jobs/ and instructions/.
+      Read README.md and the files in jobs/.
       Write a concise Markdown report listing each reusable definition,
       its trigger, its resolver and the inputs that select its work.
       Cite file paths for each entry and flag missing documentation.
