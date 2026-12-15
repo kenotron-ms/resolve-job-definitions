@@ -47,6 +47,59 @@ preparation interface. Inspect `configuration.params` and
 unavailable source rejects new work. The service must support the binding
 fields you use.
 
+## Expand a repository list in the task
+
+The [repository report](jobs/repository-report.md)
+keeps instructions in `job.params.task`. This excerpt shows the template before expansion.
+
+```yaml
+task: |
+  Prepare a short Markdown report for {{vars.audience}}.
+  Job {{builtin.job_id}} covers these repositories:
+  {{builtin.repos | bullets}}
+```
+
+Point two bindings at that file and the [shared repository list](variables.json).
+Change the ID and audience for the second job. This fragment shows the binding fields.
+
+```yaml
+job:
+  id: weekly-report
+  variables:
+    audience: release managers
+  fixed_params: [delivery_mode, actor_delivery_policy, repo_url, workspace_repo]
+  definition_source:
+    repository: https://github.com/kenotron-ms/resolve-job-definitions
+    path: jobs/repository-report.md
+    variables_path: variables.json
+```
+
+Edit `repos` in the JSON file to update both jobs on their next runs.
+To give one job a different list, set `job.variables.repos` on that binding.
+The service reads both files from one commit and records it in
+`definition_source_snapshot` and `variables_snapshot`. Check the expanded
+task in `configuration.params.task` with `job-definition-validate`.
+Keep the original template in the write request.
+
+- `{{vars.name}}` uses a binding value or the shared job's default.
+  `{{shared.name}}` reads a value directly from the JSON file.
+- `{{builtin.repos}}` uses the binding list, then the JSON list, then the
+  job's default list. Without a list, it uses named repository accesses
+  and reads, falling back to configured trigger repositories. This grants
+  no access.
+- For a resolver that accepts a list, write `repos: "{{builtin.repos}}"`.
+  A whole reference preserves the JSON type. In prose, use `| bullets`
+  for Markdown or `| csv` for a comma-separated line.
+- Other built-ins include `project_id`, `job_id`, `occurrence_id`,
+  `trigger_type`, `trigger_repositories` and the matched GitHub issue or
+  pull request's `trigger_repository`. Check `variable_render.preview_fields`
+  in the configuration for preview samples. Each run gets its actual values.
+
+For inline jobs, set `job.variables` to a mapping, even `{}` for built-ins
+alone. Only resolver input values expand. Keep delivery, publication, fixed
+and event inputs literal. Missing names, cycles and unsupported formats fail
+validation.
+
 ## Contributing
 
 Publish only material deliberately written for public reuse. Keep instructions
