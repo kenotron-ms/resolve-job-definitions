@@ -95,9 +95,12 @@ Keep the original template in the write request.
   pull request's `trigger_repository`. Check `variable_render.preview_fields`
   in the configuration for preview samples. Each run gets its actual values.
 
-For inline jobs, set `job.variables` to a mapping, even `{}` for built-ins
-alone. Only resolver input values expand. Keep delivery, publication, fixed
-and event inputs literal. Missing names, cycles and unsupported formats fail
+Use built-ins directly in any job. For example, `Report for {{builtin.job_id}}`
+works without a `variables` section. Use `job.variables` for custom values
+such as `audience` or to override a default.
+
+Only resolver input values expand. Keep delivery, publication, fixed and
+event inputs literal. Missing names, cycles and unsupported formats fail
 validation.
 
 ## Contributing
