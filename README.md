@@ -1,11 +1,38 @@
-# Resolve job instruction templates
+# Resolve job definitions
 
-Intentionally public, reusable instruction text for Amplifier Resolve job definitions.
-These files are instruction templates, not importable job-definition Markdown.
-They contain no private production instructions, credentials, project identities,
-repository grants or live schedules.
+[Repository summary](jobs/repository-summary.md) is a complete job definition
+with YAML frontmatter and a Markdown description. It uses the orchestrator
+resolver and a manual trigger. Its explicit `task` input describes the report.
 
-## Bind one shared source to multiple jobs
+## Link a complete definition
+
+On a service supporting `job.definition_source`, use a project job ID and
+the public file location. This fragment shows the binding fields only.
+
+```yaml
+job:
+  id: summary-a
+  fixed_params: [delivery_mode, actor_delivery_policy, repo_url]
+  definition_source:
+    repository: https://github.com/kenotron-ms/resolve-job-definitions
+    path: jobs/repository-summary.md
+```
+
+The Smart Tool requires these three `fixed_params` names so a source edit
+cannot change delivery or repository selection, even when a field starts absent.
+
+Use a second ID such as `summary-b` to share the same file. Preview the
+binding through `job-definition-validate` before saving. Each new occurrence
+reads the file on `main` and keeps its selected commit, exact document and
+effective inputs. Earlier runs continue with their original selection.
+The trigger is imported when the binding revision is saved. Change the
+binding explicitly to change timing or execution scope. The service checks
+project permissions separately.
+
+## Bind shared instructions to a parameter
+
+The files in [instructions](instructions/) are plain instruction text.
+They can be shared independently of a complete job definition.
 
 On a Resolve service supporting `job.instruction_sources`, each local job binding
 selects its resolver and an existing string parameter from that resolver's schema.
