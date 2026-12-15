@@ -12,7 +12,7 @@ the public file location. This fragment shows the binding fields only.
 ```yaml
 job:
   id: summary-a
-  fixed_params: [delivery_mode, actor_delivery_policy, repo_url]
+  fixed_params: [delivery_mode, actor_delivery_policy, repo_url, workspace_repo]
   params:
     branch: main
   definition_source:
@@ -20,8 +20,10 @@ job:
     path: jobs/repository-summary.md
 ```
 
-The Smart Tool requires these three `fixed_params` names so a source edit
-cannot change delivery or repository selection, even when a field starts absent.
+The Smart Tool requires `delivery_mode`, `actor_delivery_policy` and `repo_url`
+in `fixed_params` to keep delivery and publication choices stable. This
+example also fixes `workspace_repo` so a source edit cannot switch the
+orchestrator's workspace to another repository.
 
 Use a second ID such as `summary-b` to share the same file. Preview the
 binding through `job-definition-validate` before saving. Each new occurrence
