@@ -10,7 +10,7 @@ job:
   variables:
     repos: [microsoft/amplifier-bundle-skills]
     package_root: modules/tool-skills
-    package_scope: the tool-skills module
+    package_scope: "the maintained modules/tool-skills Python library project and its applicable root checks; the deprecated standalone tool-skills repository is outside scope"
   params:
     repo_url: https://github.com/microsoft/amplifier-bundle-skills
   definition_source:

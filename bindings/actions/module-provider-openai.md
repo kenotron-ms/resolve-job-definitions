@@ -9,6 +9,8 @@ job:
   fixed_params: [pipeline, delivery_mode, actor_delivery_policy, repo_url, workspace]
   variables:
     repos: [microsoft/amplifier-module-provider-openai]
+    project_name: "OpenAI Provider"
+    test_policy: "uses the existing non-live CI selection and requires no genuine provider credentials or live model calls."
   params:
     repo_url: https://github.com/microsoft/amplifier-module-provider-openai
   definition_source:

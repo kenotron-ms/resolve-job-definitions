@@ -9,6 +9,8 @@ job:
   fixed_params: [pipeline, delivery_mode, actor_delivery_policy, repo_url, workspace]
   variables:
     repos: [microsoft/amplifier-module-provider-gemini]
+    project_name: "Gemini Provider"
+    test_policy: "requires no paid model calls or live Gemini credentials."
   params:
     repo_url: https://github.com/microsoft/amplifier-module-provider-gemini
   definition_source:

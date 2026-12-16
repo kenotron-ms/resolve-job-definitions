@@ -11,34 +11,44 @@ job:
   capabilities: [local-container-engine]
   variables:
     repos: [microsoft/amplifier-smart-tools]
-    batch_limit: 3
+    batch_limit: three
   params:
     pipeline: goal
     delivery_mode: handback
     repo_url: https://github.com/microsoft/amplifier-smart-tools
     goal_condition: |
-      For {{builtin.job_id}}, maintain one Smart Tool repository.
-      {{builtin.repos | bullets}}
+      # Smart Tool Resolve dependency maintenance
 
-      Freeze a batch of at most {{vars.batch_limit}} dependency updates, with
-      a hard limit of three. Prioritize security fixes and actionable updates. Review
-      upstream compatibility notes and existing PRs first. Reuse existing work
-      and avoid overlapping writers. Record each selected item, base and head
-      before editing. Keep the batch fixed through verification.
+      Outcome: Advance a finite batch of up to {{vars.batch_limit}} dependency updates for {{builtin.repos | csv}}.
+      For each actionable item, return a ready-to-review pull request with passing applicable automated checks
+      and clear compatibility evidence, or a verified no-change, blocked, or deferred disposition.
+      A verified ready PR is success. The occurrence ends at PR handoff.
 
-      For each item, return the exact versions, change, test evidence, disposition
-      and next action. NO_CHANGE requires evidence. For deferred or blocked items
-      give the reason and the condition for resuming. Never merge.
+      ## Invariants
+      Read the repository's current contribution and branch requirements. Freeze the batch before making changes.
+      Check existing dependency PRs first, including Dependabot and existing maintenance branches. Prefer qualifying
+      the existing PR and recording the exact head and base to avoid duplicate PRs or concurrent branch edits.
+      Prioritize vulnerabilities and actionable updates; use current upstream release notes and security evidence.
+      For selected changes verify the relevant locked install, test/lint/build checks, affected CLI or public library
+      behavior, and exact-head CI required by the repo. Use bounded isolated integration when an affected contract
+      requires it; distinguish existing baseline failures from regressions. Verify final PR readback independently.
+      Open or update a dependency-only PR through the supported repository authority only when needed. If a current
+      base, branch grant, or required check cannot be verified, record the exact blocker rather than working around it.
 
-      With handback delivery, return the candidate and a review report. Leave
-      remote branches, PRs, labels and reviews unchanged. Never claim a remote
-      outcome from a local result. Do not release, deploy, alter schedules or
-      launch follow-up jobs.
+      ## Done when
+      For each selected item report package/version, disposition, exact PR link and head/base when applicable,
+      applicable check evidence, and the owner/next action. READY means the PR is open, non-draft, its dependency
+      diff and relevant evidence are reviewed, applicable queued or running checks have settled successfully,
+      and the package is ready for PR handoff. Report open failures, conflicts, unresolved required
+      checks, or qualified access failures explicitly as blocked. NO_CHANGE requires verified current inventory.
+      Preserve evidence, hand back the report, and settle and clean up only resources owned by this occurrence.
 
-      For separately authorized PR delivery, create or update a dependency-only
-      PR. READY requires an open, non-draft PR current with the base, independent
-      review of its diff and evidence, and applicable checks settled successfully
-      on its current head. Return the link and tested commit for human review.
+      ## Scope-outs
+      Stop at the ready PR or the verified disposition. Preserve branch protections, existing holds, and original operations.
+      No releases, deployments, unrelated repositories, or replay of uncertain effects.
+
+      Dependency artifact verification
+      Apply the artifact-preservation and committed-candidate verification policy in dtu_context before READY. Retain this repository's own release-age/source policy, support declarations and check budgets; record exact manifest/lock bytes and relevant artifact target-selection evidence with the existing PR handoff.
     dtu_context: |
       Match the target list to the supplied checkout or workspace before editing.
       Stop on a missing or mismatched target. The list grants no access.
