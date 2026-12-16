@@ -22,10 +22,10 @@ All times below are in `America/Los_Angeles`.
 Browse the [per-repository bindings](bindings/README.md) for library updates
 and single-repository SHA pinning. Each uses a shared file from this table.
 
-**Delivery defaults to handback.** A run returns the proposed changes and
-evidence to the caller. These examples supply no publication grants. The
-instructions for PRs, reviews, labels and merges apply only to a separately
-authorized actor configuration. A Git binding can set a trigger, variables
+**Delivery defaults to handback.** The goal conditions retain their original
+PR, review and merge criteria. Handback alone cannot satisfy a required
+GitHub operation. These examples supply no publication grants. For those
+operations use a separately authorized actor configuration. A Git binding can set a trigger, variables
 and resolver parameters. It cannot add repository grants, a worker bundle
 or service connections. Keep project-specific configuration in a separately
 reviewed job document when those settings are required.
@@ -63,11 +63,10 @@ job:
 ```
 
 Preview with `job-definition-validate` and check the source commit, trigger,
-checkout and both expanded inputs before saving. For this example,
-`{{builtin.job_id}}` becomes `skills-library-updates` and
-`{{vars.package_root}}` becomes `modules/tool-skills`. The service formats
-`{{builtin.repos | bullets}}` as a list and `{{builtin.repos | csv}}` as a
-line of text. Run the resolver preflight using the resulting parameters.
+checkout and both expanded inputs before saving. In this example,
+`{{builtin.repos | csv}}` expands to `microsoft/amplifier-bundle-skills`
+in the goal and `{{vars.package_root}}` expands to `modules/tool-skills`
+in the execution context. Run the resolver preflight using the resulting parameters.
 Validation and preflight do not enable a schedule or prove execution.
 
 ## Link a complete definition

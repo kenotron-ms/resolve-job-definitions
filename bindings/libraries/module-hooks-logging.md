@@ -10,7 +10,7 @@ job:
   variables:
     repos: [microsoft/amplifier-module-hooks-logging]
     package_root: "."
-    package_scope: the root Python package
+    package_scope: "the root Python hook library project"
   params:
     repo_url: https://github.com/microsoft/amplifier-module-hooks-logging
   definition_source:

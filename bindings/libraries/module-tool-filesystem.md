@@ -10,7 +10,7 @@ job:
   variables:
     repos: [microsoft/amplifier-module-tool-filesystem]
     package_root: "."
-    package_scope: the root Python package
+    package_scope: "the root Python library project"
   params:
     repo_url: https://github.com/microsoft/amplifier-module-tool-filesystem
   definition_source:

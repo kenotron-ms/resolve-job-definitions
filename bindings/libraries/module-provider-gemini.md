@@ -10,7 +10,7 @@ job:
   variables:
     repos: [microsoft/amplifier-module-provider-gemini]
     package_root: "."
-    package_scope: the root Python package
+    package_scope: "the root Python provider library project"
   params:
     repo_url: https://github.com/microsoft/amplifier-module-provider-gemini
   definition_source:

@@ -10,7 +10,7 @@ job:
   variables:
     repos: [microsoft/amplifier-foundation]
     package_root: "."
-    package_scope: the root library and its maintained modules
+    package_scope: "the root Python library and its maintained Python library/module projects, with one coherent selected dependency group for the entire repository"
   params:
     repo_url: https://github.com/microsoft/amplifier-foundation
   definition_source:
