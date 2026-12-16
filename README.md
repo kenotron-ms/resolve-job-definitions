@@ -4,6 +4,67 @@
 with YAML frontmatter and a Markdown description. It uses the orchestrator
 resolver and a manual trigger. Its explicit `task` input describes the report.
 
+## Recurring maintenance jobs
+
+Choose a definition by the decision the job needs to make. Each file contains
+a complete scheduled `dot-graph` Goal job. Its instructions are the resolver
+inputs `goal_condition` and `dtu_context`. The examples use public checkouts.
+All times below are in `America/Los_Angeles`.
+
+| Definition | Default schedule | Work per occurrence |
+| --- | --- | --- |
+| [Resolve Self Care dependency updates](jobs/resolve-platform-dependency-maintenance.md) | Every 20 minutes | Select one compatible change across eligible projects, including nested projects. |
+| [Resolve Smart Tool dependency updates](jobs/resolve-smart-tool-dependency-maintenance.md) | Odd hours, on the hour | Prepare up to three updates for PR review. |
+| [Amplifier library dependency updates](jobs/amplifier-library-dependency-maintenance.md) | Daily at 08:00 | Update one library, preserve supported minimums and leave merging to a maintainer. |
+| [Resolve Actions SHA pinning](jobs/resolve-action-pinning-maintenance.md) | Daily at 06:00 | Audit the entire target list, prioritize unpinned actions and select at most one repository. |
+| [Single-repository Actions SHA pinning](jobs/repository-action-pinning.md) | Daily at 06:00 | Maintain one repository and skip an open PR already marked `resolve:handled`. |
+
+**Delivery defaults to handback.** A run returns the proposed changes and
+evidence to the caller. These examples supply no publication grants. The
+instructions for PRs, reviews, labels and merges apply only to a separately
+authorized actor configuration. A Git binding can set a trigger, variables
+and resolver parameters. It cannot add repository grants, a worker bundle
+or service connections. Keep project-specific configuration in a separately
+reviewed job document when those settings are required.
+
+### Customize a recurring job
+
+For a single checkout, set the literal `repo_url` and the one-item `repos`
+list together. For a group, supply a matching authorized Goal workspace,
+clear the example `repo_url` and list only the eligible targets. A supporting
+read-only checkout does not become a target. The list itself grants no access.
+Keep workspace and delivery selectors in `fixed_params`.
+
+For example, the following binding fields select a nested package. The
+schedule stays with the binding. The source defaults to `main`.
+
+```yaml
+job:
+  id: skills-library-updates
+  trigger:
+    type: schedule
+    cron: "30 8 * * *"
+    timezone: America/Los_Angeles
+  fixed_params: [pipeline, delivery_mode, actor_delivery_policy, repo_url, workspace]
+  variables:
+    repos: [microsoft/amplifier-bundle-skills]
+    package_root: modules/tool-skills
+    package_scope: the tool-skills module
+  params:
+    repo_url: https://github.com/microsoft/amplifier-bundle-skills
+  definition_source:
+    repository: https://github.com/kenotron-ms/resolve-job-definitions
+    path: jobs/amplifier-library-dependency-maintenance.md
+```
+
+Preview with `job-definition-validate` and check the source commit, trigger,
+checkout and both expanded inputs before saving. For this example,
+`{{builtin.job_id}}` becomes `skills-library-updates` and
+`{{vars.package_root}}` becomes `modules/tool-skills`. The service formats
+`{{builtin.repos | bullets}}` as a list and `{{builtin.repos | csv}}` as a
+line of text. Run the resolver preflight using the resulting parameters.
+Validation and preflight do not enable a schedule or prove execution.
+
 ## Link a complete definition
 
 On a service supporting `job.definition_source`, use a project job ID and
