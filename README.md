@@ -19,6 +19,9 @@ All times below are in `America/Los_Angeles`.
 | [Resolve Actions SHA pinning](jobs/resolve-action-pinning-maintenance.md) | Daily at 06:00 | Audit the entire target list, prioritize unpinned actions and select at most one repository. |
 | [Single-repository Actions SHA pinning](jobs/repository-action-pinning.md) | Daily at 06:00 | Maintain one repository and skip an open PR already marked `resolve:handled`. |
 
+Browse the [per-repository bindings](bindings/README.md) for library updates
+and single-repository SHA pinning. Each uses a shared file from this table.
+
 **Delivery defaults to handback.** A run returns the proposed changes and
 evidence to the caller. These examples supply no publication grants. The
 instructions for PRs, reviews, labels and merges apply only to a separately
@@ -30,10 +33,12 @@ reviewed job document when those settings are required.
 ### Customize a recurring job
 
 For a single checkout, set the literal `repo_url` and the one-item `repos`
-list together. For a group, supply a matching authorized Goal workspace,
-clear the example `repo_url` and list only the eligible targets. A supporting
-read-only checkout does not become a target. The list itself grants no access.
-Keep workspace and delivery selectors in `fixed_params`.
+list together. For a group, use the group definition as the starting point for
+a project-specific job document. Replace the example `repo_url` with the
+Goal workspace and supply the service-granted access for each checkout.
+List only eligible targets in `variables.repos`. A supporting read-only
+checkout does not become a target. The list itself grants no access.
+Keep workspace and delivery selectors in `fixed_params` for Git bindings.
 
 For example, the following binding fields select a nested package. The
 schedule stays with the binding. The source defaults to `main`.
