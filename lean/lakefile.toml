@@ -1,0 +1,7 @@
+name = "dep_maintenance_verify"
+version = "0.1.0"
+defaultTargets = ["DepMaintenance"]
+
+[[lean_lib]]
+name = "DepMaintenance"
+srcDir = "."

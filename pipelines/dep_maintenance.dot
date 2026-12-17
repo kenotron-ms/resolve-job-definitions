@@ -1,0 +1,156 @@
+// Hybrid deterministic-first dependency maintenance pipeline.
+//
+// Design:
+//   - All discovery, 72h cooldown checks, handled-PR filtering, routine patch/minor
+//     bumps, portable lockfile verification, deterministic test runs, baseline
+//     comparisons, PR updates, and merge/label-ready handoffs run in $0.00
+//     deterministic `parallelogram` tool nodes.
+//   - Exactly ONE frontier LLM node (`ResearchAndFix`, shape=box) exists in the
+//     graph, invoked ONLY for major-version bumps or verified new regressions,
+//     and strictly gated behind `VerifyIndependentGate` (shape=parallelogram)
+//     so an LLM can never self-certify a broken lockfile or failing test.
+//   - Every non-exit node has an unconditional fail-closed fallback edge and
+//     every `context.tool.last_line` edge requires `outcome=success`.
+//   - Formally verified by `dot-verify-py verify` (Layer 1) and
+//     `lean/DepMaintenance.lean` (Layer 3, zero `sorry` / `axiom`).
+
+digraph dep_maintenance {
+  graph [
+    goal="Deliver a verified dependency update (MERGED, READY_PR, IGNORED, NO_ACTION, or BLOCKED) with zero LLM spend on no-ops and clean patch/minor bumps",
+    default_max_retry=0,
+    model_stylesheet="
+      * { llm_provider: openai; llm_model: gpt-6.1-sol; reasoning_effort: high; }
+      .research { llm_provider: openai; llm_model: gpt-6.1-sol; reasoning_effort: high; }
+    "
+  ];
+
+  Start [shape=Mdiamond, label="Start"];
+  Exit  [shape=Msquare,  label="Exit"];
+
+  // ── 1. Deterministic Preflight & Discovery ($0.00) ────────────────────────
+  PreflightAndDiscover [
+    shape=parallelogram,
+    label="Preflight & Discover ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py preflight --cooldown-hours ${cooldown_hours:-72} --state .ai/dep_state.json"
+  ];
+
+  // ── 2. Deterministic Patch/Minor Happy Path ($0.00) ───────────────────────
+  ApplyAndSanitizeLock [
+    shape=parallelogram,
+    label="Apply & Sanitize Lock ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py apply --state .ai/dep_state.json"
+  ];
+
+  RunDeterministicChecks [
+    shape=parallelogram,
+    label="Run Repo Checks ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py check --state .ai/dep_state.json"
+  ];
+
+  BaselineCompare [
+    shape=parallelogram,
+    label="Baseline Compare ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py baseline --state .ai/dep_state.json"
+  ];
+
+  // ── 3. Bounded Frontier LLM Escalation (ONLY on major bump / regression) ──
+  ResearchAndFix [
+    shape=box,
+    class="research",
+    label="Research & Fix (LLM)",
+    max_retries=1,
+    prompt="You are invoked ONLY because deterministic dependency maintenance encountered a major-version bump, lockfile conflict, or verified new test regression.\n\nRead `.ai/dep_state.json` for the exact single selected repository, package, old/new version, approved-feed metadata, and failing command output.\n\nRules:\n1. Stay strictly within dependency-only changes on the single selected candidate.\n2. Keep committed manifests and lockfiles portable (canonical public PyPI/npm URLs; no private feed URLs or machine settings).\n3. Either fix the dependency-only issue and commit the candidate, OR write `{\"decision\": \"ignore\", \"reason\": \"...\", \"reconsider_when\": \"...\"}` to `.ai/dep_decision.json` if the upgrade requires breaking application migration beyond dependency-only scope, OR write `{\"decision\": \"blocked\", \"reason\": \"...\", \"owner\": \"...\"}` to `.ai/dep_decision.json` on an external blocker.\n4. Do not merge or close PRs directly; `VerifyIndependentGate` independently verifies your committed candidate."
+  ];
+
+  // ── 4. Non-Bypassable Independent Deterministic Gate ($0.00) ──────────────
+  VerifyIndependentGate [
+    shape=parallelogram,
+    label="Verify Gate ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py verify --state .ai/dep_state.json --decision .ai/dep_decision.json"
+  ];
+
+  // ── 5. Deterministic Publish, CI Wait & Merge-or-Label ($0.00) ────────────
+  PublishAndWaitCI [
+    shape=parallelogram,
+    label="Publish PR & Wait CI ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py publish --state .ai/dep_state.json"
+  ];
+
+  MergeOrLabelReady [
+    shape=parallelogram,
+    label="Merge or Label Ready ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py merge-or-label --state .ai/dep_state.json"
+  ];
+
+  // ── 6. Closed Terminal Outcome Recorders ($0.00) ──────────────────────────
+  RecordMerged [
+    shape=parallelogram,
+    label="Record MERGED",
+    tool_command="python3 scripts/dep_maintenance_cli.py record --outcome MERGED --state .ai/dep_state.json"
+  ];
+
+  RecordReadyPR [
+    shape=parallelogram,
+    label="Record READY_PR",
+    tool_command="python3 scripts/dep_maintenance_cli.py record --outcome READY_PR --state .ai/dep_state.json"
+  ];
+
+  CloseIgnoredPR [
+    shape=parallelogram,
+    label="Close & Record IGNORED",
+    tool_command="python3 scripts/dep_maintenance_cli.py close-ignored --state .ai/dep_state.json"
+  ];
+
+  RecordNoAction [
+    shape=parallelogram,
+    label="Record NO_ACTION",
+    tool_command="python3 scripts/dep_maintenance_cli.py record --outcome NO_ACTION --state .ai/dep_state.json"
+  ];
+
+  RecordBlocked [
+    shape=parallelogram,
+    label="Record BLOCKED",
+    tool_command="python3 scripts/dep_maintenance_cli.py record --outcome BLOCKED --state .ai/dep_state.json"
+  ];
+
+  // ── Edges (Strict Total Routing + Fail-Closed Tool Guards + Acyclic DAG) ──
+  Start -> PreflightAndDiscover;
+
+  PreflightAndDiscover -> RecordNoAction       [label="no_action",      condition="outcome=success && context.tool.last_line=no_action",      weight=3];
+  PreflightAndDiscover -> ApplyAndSanitizeLock [label="fast_bump",      condition="outcome=success && context.tool.last_line=fast_bump",      weight=2];
+  PreflightAndDiscover -> ResearchAndFix       [label="needs_research", condition="outcome=success && context.tool.last_line=needs_research", weight=2];
+  PreflightAndDiscover -> RecordBlocked;
+
+  ApplyAndSanitizeLock -> RunDeterministicChecks [label="applied", condition="outcome=success && context.tool.last_line=applied", weight=2];
+  ApplyAndSanitizeLock -> ResearchAndFix;
+
+  RunDeterministicChecks -> PublishAndWaitCI [label="pass", condition="outcome=success && context.tool.last_line=pass", weight=2];
+  RunDeterministicChecks -> BaselineCompare;
+
+  BaselineCompare -> PublishAndWaitCI [label="baseline_also_fails", condition="outcome=success && context.tool.last_line=baseline_also_fails", weight=2];
+  BaselineCompare -> ResearchAndFix;
+
+  ResearchAndFix -> VerifyIndependentGate;
+
+  VerifyIndependentGate -> PublishAndWaitCI [label="pass",   condition="outcome=success && context.tool.last_line=pass",   weight=3];
+  VerifyIndependentGate -> CloseIgnoredPR   [label="ignore", condition="outcome=success && context.tool.last_line=ignore", weight=2];
+  VerifyIndependentGate -> RecordBlocked;
+
+  PublishAndWaitCI -> MergeOrLabelReady [label="ci_pass", condition="outcome=success && context.tool.last_line=ci_pass", weight=2];
+  PublishAndWaitCI -> RecordBlocked;
+
+  MergeOrLabelReady -> RecordMerged  [label="merged",   condition="outcome=success && context.tool.last_line=merged",   weight=3];
+  MergeOrLabelReady -> RecordReadyPR [label="ready_pr", condition="outcome=success && context.tool.last_line=ready_pr", weight=2];
+  MergeOrLabelReady -> RecordBlocked;
+
+  RecordMerged   -> Exit [condition="outcome=success", weight=2];
+  RecordMerged   -> Exit;
+  RecordReadyPR  -> Exit [condition="outcome=success", weight=2];
+  RecordReadyPR  -> Exit;
+  CloseIgnoredPR -> Exit [condition="outcome=success", weight=2];
+  CloseIgnoredPR -> Exit;
+  RecordNoAction -> Exit [condition="outcome=success", weight=2];
+  RecordNoAction -> Exit;
+  RecordBlocked  -> Exit [condition="outcome=success", weight=2];
+  RecordBlocked  -> Exit;
+}

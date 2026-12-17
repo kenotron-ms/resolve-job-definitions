@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""Deterministic CLI for `pipelines/dep_maintenance.dot`.
+
+Pure Python 3 stdlib (zero extra dependencies) designed to run inside a Resolve
+worker container where `git`, `gh`, `uv` / `npm`, and any approved package-feed
+environment configuration are already mounted.
+
+Every subcommand writes structured state to `--state` and prints ONE final
+routing token on the last line of stdout for fail-closed DOT routing
+(`outcome=success && context.tool.last_line=<token>`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+HANDLED_LABELS = {"ready-to-merge", "resolve:handled", "selfcare:handled", "do-not-merge"}
+PRIVATE_FEED_PATTERNS = (
+    re.compile(r"pkgs\.dev\.azure\.com", re.I),
+    re.compile(r"artifacts\.dev\.azure\.com", re.I),
+    re.compile(r"visualstudio\.com/.+/_packaging", re.I),
+)
+
+
+def run(cmd: list[str], cwd: Path | None = None, timeout: int = 300) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, timeout=timeout, check=False)
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def emit(token: str) -> int:
+    sys.stdout.write(f"{token}\n")
+    sys.stdout.flush()
+    return 0
+
+
+def parse_semver_major(ver: str) -> int | None:
+    m = re.match(r"^v?(\d+)", ver.strip())
+    return int(m.group(1)) if m else None
+
+
+def is_major_bump(old_ver: str, new_ver: str) -> bool:
+    m1, m2 = parse_semver_major(old_ver), parse_semver_major(new_ver)
+    return m1 is not None and m2 is not None and m2 > m1
+
+
+def pypi_release_time(package: str, version: str) -> datetime | None:
+    url = f"https://pypi.org/pypi/{package}/{version}/json"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        times = []
+        for f in data.get("urls") or []:
+            ts = f.get("upload_time_iso_8601")
+            if ts:
+                times.append(datetime.fromisoformat(ts.replace("Z", "+00:00")))
+        return min(times) if times else None
+    except Exception:
+        return None
+
+
+def npm_release_time(package: str, version: str) -> datetime | None:
+    url = f"https://registry.npmjs.org/{package}"
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ts = (data.get("time") or {}).get(version)
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
+    except Exception:
+        return None
+
+
+def check_lockfile_portability(repo_dir: Path) -> list[str]:
+    """Fail loudly if any tracked manifest or lockfile contains private feed URLs."""
+    violations: list[str] = []
+    for name in ("uv.lock", "pyproject.toml", "package-lock.json", "package.json", "pnpm-lock.yaml"):
+        for path in repo_dir.rglob(name):
+            if ".git" in path.parts or "node_modules" in path.parts or ".venv" in path.parts:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for pat in PRIVATE_FEED_PATTERNS:
+                if pat.search(text):
+                    violations.append(f"{path.relative_to(repo_dir)}: matched private feed pattern {pat.pattern}")
+    return violations
+
+
+def sanitize_npm_lock_urls(repo_dir: Path) -> bool:
+    """Rewrite Azure Artifacts npm feed URLs back to canonical registry.npmjs.org when present."""
+    changed = False
+    for path in repo_dir.rglob("package-lock.json"):
+        if "node_modules" in path.parts or ".git" in path.parts:
+            continue
+        raw = path.read_text(encoding="utf-8")
+        updated = re.sub(
+            r"https://pkgs\.dev\.azure\.com/[^\"'\s]+/npm/registry/",
+            "https://registry.npmjs.org/",
+            raw,
+        )
+        if updated != raw:
+            path.write_text(updated, encoding="utf-8")
+            changed = True
+    return changed
+
+
+def open_dependency_prs(repo_slug: str) -> list[dict[str, Any]]:
+    res = run([
+        "gh", "pr", "list", "-R", repo_slug, "--state", "open", "--limit", "50",
+        "--json", "number,title,headRefName,headRefOid,isDraft,labels,author,mergeStateStatus,reviewDecision,url",
+    ])
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return []
+
+
+def pr_is_already_handled(pr: dict[str, Any]) -> bool:
+    labels = {str(lbl.get("name", "")).lower() for lbl in (pr.get("labels") or [])}
+    return bool(labels & HANDLED_LABELS)
+
+
+def detect_repo_slug(repo_dir: Path) -> str:
+    res = run(["git", "remote", "get-url", "origin"], cwd=repo_dir)
+    url = res.stdout.strip()
+    m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", url)
+    return m.group(1) if m else ""
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo).resolve()
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=args.cooldown_hours)
+    repo_slug = args.repo_slug or detect_repo_slug(repo_dir)
+
+    state: dict[str, Any] = {
+        "checked_at_utc": now.isoformat(),
+        "cooldown_hours": args.cooldown_hours,
+        "cooldown_cutoff_utc": cutoff.isoformat(),
+        "repo_dir": str(repo_dir),
+        "repo_slug": repo_slug,
+        "skipped_handled_prs": [],
+        "candidate": None,
+    }
+
+    # 1. Inspect existing open PRs; skip anything already labeled ready-to-merge / resolve:handled / do-not-merge
+    prs = open_dependency_prs(repo_slug) if repo_slug else []
+    unhandled_dep_pr = None
+    for pr in prs:
+        title_l = (pr.get("title") or "").lower()
+        author = ((pr.get("author") or {}).get("login") or "").lower()
+        is_dep = (
+            "dep" in title_l
+            or "bump" in title_l
+            or author in ("app/dependabot", "dependabot", "app/amplifier-resolve", "amplifier-resolve")
+        )
+        if not is_dep:
+            continue
+        if pr_is_already_handled(pr):
+            state["skipped_handled_prs"].append({
+                "number": pr["number"],
+                "head_sha": pr.get("headRefOid"),
+                "labels": [l["name"] for l in (pr.get("labels") or [])],
+            })
+            continue
+        if unhandled_dep_pr is None and not pr.get("isDraft"):
+            unhandled_dep_pr = pr
+
+    if unhandled_dep_pr is not None:
+        state["candidate"] = {
+            "kind": "existing_pr",
+            "pr_number": unhandled_dep_pr["number"],
+            "pr_url": unhandled_dep_pr.get("url"),
+            "branch": unhandled_dep_pr.get("headRefName"),
+            "head_sha": unhandled_dep_pr.get("headRefOid"),
+            "title": unhandled_dep_pr.get("title"),
+        }
+        save_json(Path(args.state), state)
+        return emit("fast_bump")
+
+    # 2. Deterministic outdated scan using native package manager against configured approved feed
+    candidate = None
+    if (repo_dir / "pyproject.toml").exists() and (repo_dir / "uv.lock").exists():
+        # Dry-run lock upgrade against worker's configured approved feed + cooldown cutoff
+        res = run(
+            ["uv", "lock", "--upgrade", "--dry-run", "--exclude-newer", cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")],
+            cwd=repo_dir,
+            timeout=180,
+        )
+        # Parse `Updated <pkg> v<old> -> v<new>` lines emitted by `uv lock --dry-run`
+        for line in (res.stderr + "\n" + res.stdout).splitlines():
+            m = re.search(r"Updated\s+([A-Za-z0-9_.-]+)\s+v?([^\s]+)\s+->\s+v?([^\s]+)", line)
+            if not m:
+                continue
+            pkg, old_v, new_v = m.group(1), m.group(2), m.group(3)
+            pub = pypi_release_time(pkg, new_v)
+            if pub is not None and pub > cutoff:
+                continue
+            candidate = {
+                "kind": "uv_package",
+                "package": pkg,
+                "old_version": old_v,
+                "new_version": new_v,
+                "published_at_utc": pub.isoformat() if pub else None,
+                "is_major": is_major_bump(old_v, new_v),
+            }
+            break
+    elif (repo_dir / "package.json").exists() and (repo_dir / "package-lock.json").exists():
+        res = run(["npm", "outdated", "--json"], cwd=repo_dir, timeout=180)
+        if res.stdout.strip():
+            try:
+                outdated = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                outdated = {}
+            for pkg, info in sorted(outdated.items()):
+                cur_v = str(info.get("current") or "")
+                want_v = str(info.get("wanted") or info.get("latest") or "")
+                if not cur_v or not want_v or cur_v == want_v:
+                    continue
+                pub = npm_release_time(pkg, want_v)
+                if pub is not None and pub > cutoff:
+                    continue
+                candidate = {
+                    "kind": "npm_package",
+                    "package": pkg,
+                    "old_version": cur_v,
+                    "new_version": want_v,
+                    "published_at_utc": pub.isoformat() if pub else None,
+                    "is_major": is_major_bump(cur_v, want_v),
+                }
+                break
+
+    if candidate is None:
+        save_json(Path(args.state), state)
+        return emit("no_action")
+
+    state["candidate"] = candidate
+    save_json(Path(args.state), state)
+    return emit("needs_research" if candidate.get("is_major") else "fast_bump")
+
+
+def cmd_apply(args: argparse.Namespace) -> int:
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    cand = state.get("candidate") or {}
+    kind = cand.get("kind")
+
+    if kind == "existing_pr":
+        branch = cand.get("branch")
+        if not branch:
+            return emit("fail")
+        r = run(["git", "fetch", "origin", branch], cwd=repo_dir)
+        if r.returncode != 0:
+            return emit("fail")
+        r = run(["git", "checkout", "-B", branch, f"origin/{branch}"], cwd=repo_dir)
+        if r.returncode != 0:
+            return emit("fail")
+    elif kind == "uv_package":
+        pkg = cand["package"]
+        cutoff = state["cooldown_cutoff_utc"]
+        branch = f"deps/{pkg}-{cand['new_version']}"
+        run(["git", "checkout", "-B", branch], cwd=repo_dir)
+        r = run(
+            ["uv", "lock", "--upgrade-package", pkg, "--exclude-newer", cutoff],
+            cwd=repo_dir,
+            timeout=240,
+        )
+        if r.returncode != 0:
+            state["apply_error"] = r.stderr[-1000:]
+            save_json(state_path, state)
+            return emit("fail")
+        cand["branch"] = branch
+    elif kind == "npm_package":
+        pkg = cand["package"]
+        new_v = cand["new_version"]
+        branch = f"deps/{pkg.replace('/', '-')}-{new_v}"
+        run(["git", "checkout", "-B", branch], cwd=repo_dir)
+        r = run(["npm", "install", f"{pkg}@{new_v}", "--package-lock-only"], cwd=repo_dir, timeout=240)
+        if r.returncode != 0:
+            state["apply_error"] = r.stderr[-1000:]
+            save_json(state_path, state)
+            return emit("fail")
+        sanitize_npm_lock_urls(repo_dir)
+        cand["branch"] = branch
+    else:
+        return emit("fail")
+
+    violations = check_lockfile_portability(repo_dir)
+    if violations:
+        state["portability_violations"] = violations
+        save_json(state_path, state)
+        return emit("fail")
+
+    save_json(state_path, state)
+    return emit("applied")
+
+
+def run_repo_tests(repo_dir: Path) -> tuple[bool, str]:
+    custom_cmd = os.environ.get("DEP_MAINT_TEST_CMD", "").strip()
+    if custom_cmd:
+        r = run(["sh", "-c", custom_cmd], cwd=repo_dir, timeout=600)
+        return r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
+    if (repo_dir / "pyproject.toml").exists():
+        r = run(["uv", "run", "--frozen", "pytest"], cwd=repo_dir, timeout=600)
+        return r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
+    if (repo_dir / "package.json").exists():
+        r = run(["npm", "test"], cwd=repo_dir, timeout=600)
+        return r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
+    return True, "no test suite detected"
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    violations = check_lockfile_portability(repo_dir)
+    if violations:
+        state["portability_violations"] = violations
+        save_json(state_path, state)
+        return emit("fail")
+    ok, output = run_repo_tests(repo_dir)
+    state["check_passed"] = ok
+    state["check_output_tail"] = output
+    save_json(state_path, state)
+    return emit("pass" if ok else "fail")
+
+
+def cmd_baseline(args: argparse.Namespace) -> int:
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    wt = repo_dir / ".ai" / "_baseline_wt"
+    run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_dir)
+    r = run(["git", "worktree", "add", "--detach", str(wt), "origin/main"], cwd=repo_dir)
+    if r.returncode != 0:
+        return emit("new_regression")
+    try:
+        base_ok, base_out = run_repo_tests(wt)
+    finally:
+        run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_dir)
+    state["baseline_passed"] = base_ok
+    state["baseline_output_tail"] = base_out
+    save_json(state_path, state)
+    return emit("new_regression" if base_ok else "baseline_also_fails")
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """Non-bypassable independent deterministic verification gate after LLM node."""
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    decision = load_json(Path(args.decision)) if args.decision else {}
+    dec_val = str(decision.get("decision") or "").lower().strip()
+    if dec_val == "ignore":
+        state["decision"] = decision
+        save_json(state_path, state)
+        return emit("ignore")
+    if dec_val == "blocked":
+        state["decision"] = decision
+        save_json(state_path, state)
+        return emit("blocked")
+
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    violations = check_lockfile_portability(repo_dir)
+    if violations:
+        state["verify_portability_violations"] = violations
+        save_json(state_path, state)
+        return emit("blocked")
+    ok, output = run_repo_tests(repo_dir)
+    state["verify_passed"] = ok
+    state["verify_output_tail"] = output
+    save_json(state_path, state)
+    return emit("pass" if ok else "blocked")
+
+
+def cmd_publish(args: argparse.Namespace) -> int:
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    repo_slug = state.get("repo_slug") or detect_repo_slug(repo_dir)
+    cand = state.get("candidate") or {}
+
+    # Commit any dirty lock/manifest changes cleanly
+    diff = run(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip()
+    if diff:
+        title = cand.get("title") or f"chore(deps): update {cand.get('package', 'dependency')} to {cand.get('new_version', '')}".strip()
+        run(["git", "add", "-u"], cwd=repo_dir)
+        run(["git", "commit", "-m", title], cwd=repo_dir)
+
+    branch = cand.get("branch") or run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir).stdout.strip()
+    push = run(["git", "push", "-u", "origin", branch], cwd=repo_dir)
+    if push.returncode != 0:
+        state["publish_error"] = push.stderr[-1000:]
+        save_json(state_path, state)
+        return emit("ci_fail")
+
+    pr_num = cand.get("pr_number")
+    if not pr_num and repo_slug:
+        title = f"chore(deps): update {cand.get('package', 'dependency')} to {cand.get('new_version', '')}".strip()
+        body = (
+            f"Automated dependency update verified via deterministic preflight + lockfile portability check.\n\n"
+            f"- Package: `{cand.get('package')}` (`{cand.get('old_version')}` -> `{cand.get('new_version')}`)\n"
+            f"- Cooldown cutoff (UTC): `{state.get('cooldown_cutoff_utc')}`\n"
+        )
+        cr = run(["gh", "pr", "create", "-R", repo_slug, "--head", branch, "--title", title, "--body", body], cwd=repo_dir)
+        if cr.returncode != 0:
+            state["publish_error"] = cr.stderr[-1000:]
+            save_json(state_path, state)
+            return emit("ci_fail")
+        m = re.search(r"/pull/(\d+)", cr.stdout)
+        if m:
+            cand["pr_number"] = int(m.group(1))
+            cand["pr_url"] = cr.stdout.strip()
+            pr_num = cand["pr_number"]
+
+    if pr_num and repo_slug:
+        watch = run(["gh", "pr", "checks", str(pr_num), "-R", repo_slug, "--watch"], timeout=600)
+        state["ci_passed"] = (watch.returncode == 0)
+        save_json(state_path, state)
+        return emit("ci_pass" if watch.returncode == 0 else "ci_fail")
+
+    save_json(state_path, state)
+    return emit("ci_pass")
+
+
+def cmd_merge_or_label(args: argparse.Namespace) -> int:
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    repo_slug = state.get("repo_slug") or ""
+    pr_num = (state.get("candidate") or {}).get("pr_number")
+    if not repo_slug or not pr_num:
+        return emit("blocked")
+
+    m = run(["gh", "pr", "merge", str(pr_num), "-R", repo_slug, "--squash", "--delete-branch"])
+    if m.returncode == 0:
+        state["merged"] = True
+        save_json(state_path, state)
+        return emit("merged")
+
+    err = (m.stderr + "\n" + m.stdout).lower()
+    if any(k in err for k in ("403", "405", "review", "protected", "policy", "not permitted", "approval")):
+        # Label once as ready-to-merge + resolve:handled so future runs skip it cleanly
+        run(["gh", "pr", "edit", str(pr_num), "-R", repo_slug, "--add-label", "ready-to-merge,resolve:handled"])
+        state["merged"] = False
+        state["ready_pr_reason"] = m.stderr.strip()[:400]
+        save_json(state_path, state)
+        return emit("ready_pr")
+
+    state["merge_error"] = m.stderr.strip()[:400]
+    save_json(state_path, state)
+    return emit("blocked")
+
+
+def cmd_close_ignored(args: argparse.Namespace) -> int:
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    repo_slug = state.get("repo_slug") or ""
+    pr_num = (state.get("candidate") or {}).get("pr_number")
+    reason = (state.get("decision") or {}).get("reason") or "Declined after compatibility verification."
+    if repo_slug and pr_num:
+        run(["gh", "pr", "close", str(pr_num), "-R", repo_slug, "-c", f"Closing dependency PR: {reason}"])
+    state["terminal_outcome"] = "IGNORED"
+    save_json(state_path, state)
+    return emit("ignored")
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    state["terminal_outcome"] = args.outcome
+    state["recorded_at_utc"] = datetime.now(timezone.utc).isoformat()
+    save_json(state_path, state)
+    return emit(args.outcome.lower())
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Deterministic dependency-maintenance worker CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("preflight")
+    sp.add_argument("--repo", default=".")
+    sp.add_argument("--repo-slug", default="")
+    sp.add_argument("--cooldown-hours", type=int, default=72)
+    sp.add_argument("--state", required=True)
+    sp.set_defaults(func=cmd_preflight)
+
+    for name, fn in (
+        ("apply", cmd_apply),
+        ("check", cmd_check),
+        ("baseline", cmd_baseline),
+        ("publish", cmd_publish),
+        ("merge-or-label", cmd_merge_or_label),
+        ("close-ignored", cmd_close_ignored),
+    ):
+        s = sub.add_parser(name)
+        s.add_argument("--state", required=True)
+        s.set_defaults(func=fn)
+
+    sv = sub.add_parser("verify")
+    sv.add_argument("--state", required=True)
+    sv.add_argument("--decision", default="")
+    sv.set_defaults(func=cmd_verify)
+
+    sr = sub.add_parser("record")
+    sr.add_argument("--outcome", required=True)
+    sr.add_argument("--state", required=True)
+    sr.set_defaults(func=cmd_record)
+
+    args = p.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
