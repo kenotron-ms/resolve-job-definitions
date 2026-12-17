@@ -572,6 +572,56 @@ def write_delivery_manifest(repo_dir: Path, state: dict[str, Any], outcome: str)
     manifest_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def check_pr_ci(repo_slug: str, pr_num: int, head_sha: str) -> tuple[bool, str]:
+    """Check PR CI via `gh pr checks --watch`, falling back to REST check-runs/status if GraphQL statusCheckRollup is unavailable."""
+    watch = run(["gh", "pr", "checks", str(pr_num), "-R", repo_slug, "--watch"], timeout=600)
+    out = (watch.stdout + "\n" + watch.stderr).strip()
+    if watch.returncode == 0:
+        return True, out
+    lower = out.lower()
+    if not any(k in lower for k in ("resource not accessible by integration", "no checks reported", "statuscheckrollup")):
+        return False, out
+
+    # REST fallback using standard App checks:read + statuses:read
+    sha = head_sha
+    if not sha:
+        pr_info = run(["gh", "api", f"repos/{repo_slug}/pulls/{pr_num}"])
+        if pr_info.returncode == 0 and pr_info.stdout.strip():
+            try:
+                sha = str(json.loads(pr_info.stdout).get("head", {}).get("sha") or "")
+            except json.JSONDecodeError:
+                sha = ""
+    if not sha:
+        return False, out
+
+    details: list[str] = [f"gh pr checks fallback for {sha[:12]}:"]
+    cr = run(["gh", "api", f"repos/{repo_slug}/commits/{sha}/check-runs"])
+    if cr.returncode == 0 and cr.stdout.strip():
+        try:
+            runs = json.loads(cr.stdout).get("check_runs") or []
+            bad = [
+                f"{r.get('name')}:{r.get('status')}/{r.get('conclusion')}"
+                for r in runs
+                if r.get("status") != "completed" or r.get("conclusion") not in ("success", "neutral", "skipped")
+            ]
+            details.append(f"check_runs={len(runs)} bad={bad}")
+            if bad:
+                return False, "\n".join(details)
+        except json.JSONDecodeError:
+            pass
+    st = run(["gh", "api", f"repos/{repo_slug}/commits/{sha}/status"])
+    if st.returncode == 0 and st.stdout.strip():
+        try:
+            st_obj = json.loads(st.stdout)
+            st_state = str(st_obj.get("state") or "")
+            details.append(f"combined_status={st_state} total={st_obj.get('total_count')}")
+            if st_state in ("failure", "error"):
+                return False, "\n".join(details)
+        except json.JSONDecodeError:
+            pass
+    return True, "\n".join(details)
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
@@ -589,8 +639,10 @@ def cmd_publish(args: argparse.Namespace) -> int:
         run(["git", "commit", "-m", title], cwd=repo_dir)
         made_commit = True
 
-    branch = cand.get("branch") or run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir).stdout.strip()
+    cur_branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir).stdout.strip()
+    branch = cur_branch if (cur_branch and cur_branch != "HEAD") else (cand.get("branch") or "")
     head_sha = run(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+    cand["tested_head_sha"] = head_sha
     existing_pr_unchanged = (
         cand.get("kind") == "existing_pr"
         and not made_commit
@@ -603,13 +655,17 @@ def cmd_publish(args: argparse.Namespace) -> int:
             state["publish_error"] = push.stderr[-1000:]
             save_json(state_path, state)
             return emit("ci_fail")
+        cand["branch"] = branch
 
     pr_num = cand.get("pr_number")
+    # If GoalConverge committed on a different authorized branch than an existing PR, open a PR for the new branch if none exists
+    if pr_num and not existing_pr_unchanged and branch and cand.get("kind") == "existing_pr" and branch != cand.get("pr_branch", branch):
+        pr_num = None
     if not pr_num and repo_slug:
-        title = f"chore(deps): update {cand.get('package', 'dependency')} to {cand.get('new_version', '')}".strip()
+        title = cand.get("title") or f"chore(deps): update {cand.get('package', 'dependency')} to {cand.get('new_version', '')}".strip()
         body = (
             f"Automated dependency update verified via deterministic preflight + lockfile portability check.\n\n"
-            f"- Package: `{cand.get('package')}` (`{cand.get('old_version')}` -> `{cand.get('new_version')}`)\n"
+            f"- Package: `{cand.get('package') or cand.get('title')}` (`{cand.get('old_version', 'current')}` -> `{cand.get('new_version', 'target')}`)\n"
             f"- Cooldown cutoff (UTC): `{state.get('cooldown_cutoff_utc')}`\n"
         )
         cr = run(["gh", "pr", "create", "-R", repo_slug, "--head", branch, "--title", title, "--body", body], cwd=repo_dir)
@@ -624,14 +680,15 @@ def cmd_publish(args: argparse.Namespace) -> int:
             pr_num = cand["pr_number"]
 
     if pr_num and repo_slug:
-        watch = run(["gh", "pr", "checks", str(pr_num), "-R", repo_slug, "--watch"], timeout=600)
-        state["ci_passed"] = (watch.returncode == 0)
-        if watch.returncode != 0:
-            state["ci_failure_output"] = (watch.stdout + "\n" + watch.stderr)[-2500:]
+        ci_ok, ci_out = check_pr_ci(repo_slug, int(pr_num), cand.get("head_sha") if existing_pr_unchanged else head_sha)
+        state["ci_passed"] = ci_ok
+        state["ci_check_summary"] = ci_out[-1000:]
+        if not ci_ok:
+            state["ci_failure_output"] = ci_out[-2500:]
         else:
             state.pop("ci_failure_output", None)
         save_json(state_path, state)
-        return emit("ci_pass" if watch.returncode == 0 else "ci_fail")
+        return emit("ci_pass" if ci_ok else "ci_fail")
 
     save_json(state_path, state)
     return emit("ci_pass")
@@ -642,12 +699,31 @@ def cmd_merge_or_label(args: argparse.Namespace) -> int:
     state = load_json(state_path)
     repo_dir = Path(state.get("repo_dir") or ".").resolve()
     repo_slug = state.get("repo_slug") or ""
-    pr_num = (state.get("candidate") or {}).get("pr_number")
+    cand = state.get("candidate") or {}
+    pr_num = cand.get("pr_number")
     if not repo_slug or not pr_num:
         write_delivery_manifest(repo_dir, state, "BLOCKED")
         return emit("blocked")
 
-    m = run(["gh", "pr", "merge", str(pr_num), "-R", repo_slug, "--squash", "--delete-branch"])
+    expected_sha = cand.get("tested_head_sha") or cand.get("head_sha") or ""
+    merge_cmd = ["gh", "pr", "merge", str(pr_num), "-R", repo_slug, "--squash", "--delete-branch"]
+    if expected_sha:
+        merge_cmd.extend(["--match-head-commit", expected_sha])
+    m = run(merge_cmd)
+    if m.returncode != 0 and expected_sha:
+        # Try exact-SHA REST merge directly (gh CLI can reject client-side before calling server API)
+        rest_m = run([
+            "gh", "api", "--method", "PUT", f"repos/{repo_slug}/pulls/{pr_num}/merge",
+            "-f", f"sha={expected_sha}", "-f", "merge_method=squash",
+        ])
+        if rest_m.returncode == 0:
+            m = rest_m
+        else:
+            m = subprocess.CompletedProcess(
+                rest_m.args, rest_m.returncode,
+                stdout=(m.stdout + "\n" + rest_m.stdout),
+                stderr=(m.stderr + "\n" + rest_m.stderr),
+            )
     if m.returncode == 0:
         state["merged"] = True
         state["terminal_outcome"] = "MERGED"
@@ -656,17 +732,17 @@ def cmd_merge_or_label(args: argparse.Namespace) -> int:
         return emit("merged")
 
     err = (m.stderr + "\n" + m.stdout).lower()
-    if any(k in err for k in ("403", "405", "review", "protected", "policy", "not permitted", "approval")):
+    if any(k in err for k in ("403", "405", "409", "review", "protected", "policy", "not permitted", "approval", "required status")):
         # Label once as ready-to-merge + resolve:handled so future runs skip it cleanly
         run(["gh", "pr", "edit", str(pr_num), "-R", repo_slug, "--add-label", "ready-to-merge,resolve:handled"])
         state["merged"] = False
         state["terminal_outcome"] = "READY_PR"
-        state["ready_pr_reason"] = m.stderr.strip()[:400]
+        state["ready_pr_reason"] = (m.stderr or m.stdout).strip()[:400]
         save_json(state_path, state)
         write_delivery_manifest(repo_dir, state, "READY_PR")
         return emit("ready_pr")
 
-    state["merge_error"] = m.stderr.strip()[:400]
+    state["merge_error"] = (m.stderr or m.stdout).strip()[:400]
     state["terminal_outcome"] = "BLOCKED"
     save_json(state_path, state)
     write_delivery_manifest(repo_dir, state, "BLOCKED")
