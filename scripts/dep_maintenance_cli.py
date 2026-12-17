@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-HANDLED_LABELS = {"ready-to-merge", "resolve:handled", "selfcare:handled", "do-not-merge"}
+HANDLED_LABELS = {"ready-to-merge", "resolve:handled", "selfcare:handled", "do-not-merge", "dep-blocked"}
 PRIVATE_FEED_PATTERNS = (
     re.compile(r"pkgs\.dev\.azure\.com", re.I),
     re.compile(r"artifacts\.dev\.azure\.com", re.I),
@@ -150,6 +150,31 @@ def detect_repo_slug(repo_dir: Path) -> str:
     return m.group(1) if m else ""
 
 
+def closed_ignored_or_blocked_branches(repo_slug: str) -> set[str]:
+    """Return headRefNames of recently closed/ignored dependency PRs (prevents cross-run re-escalation)."""
+    if not repo_slug:
+        return set()
+    res = run([
+        "gh", "pr", "list", "-R", repo_slug, "--state", "closed", "--limit", "50",
+        "--json", "headRefName,mergedAt,labels",
+    ])
+    if res.returncode != 0 or not res.stdout.strip():
+        return set()
+    try:
+        items = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return set()
+    out: set[str] = set()
+    for pr in items:
+        if pr.get("mergedAt"):
+            continue
+        labels = {str(lbl.get("name", "")).lower() for lbl in (pr.get("labels") or [])}
+        ref = str(pr.get("headRefName") or "")
+        if ref and (labels & HANDLED_LABELS or ref.startswith("deps/")):
+            out.add(ref)
+    return out
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).resolve()
     now = datetime.now(timezone.utc)
@@ -166,9 +191,11 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "candidate": None,
     }
 
-    # 1. Inspect existing open PRs; skip anything already labeled ready-to-merge / resolve:handled / do-not-merge
+    # 1. Inspect existing open PRs; skip anything already labeled ready-to-merge / resolve:handled / dep-blocked / do-not-merge
     prs = open_dependency_prs(repo_slug) if repo_slug else []
-    unhandled_dep_pr = None
+    closed_skip_refs = closed_ignored_or_blocked_branches(repo_slug)
+    unhandled_prs: list[dict[str, Any]] = []
+    other_open_prs: list[dict[str, Any]] = []
     for pr in prs:
         title_l = (pr.get("title") or "").lower()
         author = ((pr.get("author") or {}).get("login") or "").lower()
@@ -178,6 +205,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             or author in ("app/dependabot", "dependabot", "app/amplifier-resolve", "amplifier-resolve")
         )
         if not is_dep:
+            other_open_prs.append({"number": pr["number"], "title": pr.get("title"), "branch": pr.get("headRefName")})
             continue
         if pr_is_already_handled(pr):
             state["skipped_handled_prs"].append({
@@ -186,48 +214,46 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 "labels": [l["name"] for l in (pr.get("labels") or [])],
             })
             continue
-        if unhandled_dep_pr is None and not pr.get("isDraft"):
-            unhandled_dep_pr = pr
+        if not pr.get("isDraft"):
+            unhandled_prs.append({
+                "kind": "existing_pr",
+                "pr_number": pr["number"],
+                "pr_url": pr.get("url"),
+                "branch": pr.get("headRefName"),
+                "head_sha": pr.get("headRefOid"),
+                "title": pr.get("title"),
+                "merge_state": pr.get("mergeStateStatus"),
+                "review_decision": pr.get("reviewDecision"),
+            })
 
-    if unhandled_dep_pr is not None:
-        state["candidate"] = {
-            "kind": "existing_pr",
-            "pr_number": unhandled_dep_pr["number"],
-            "pr_url": unhandled_dep_pr.get("url"),
-            "branch": unhandled_dep_pr.get("headRefName"),
-            "head_sha": unhandled_dep_pr.get("headRefOid"),
-            "title": unhandled_dep_pr.get("title"),
-        }
-        save_json(Path(args.state), state)
-        return emit("fast_bump")
-
-    # 2. Deterministic outdated scan using native package manager against configured approved feed
-    candidate = None
+    # 2. Deterministic approved-feed outdated scan (72h original upstream publish cutoff, skipping blocked/ignored versions)
+    outdated_candidates: list[dict[str, Any]] = []
     if (repo_dir / "pyproject.toml").exists() and (repo_dir / "uv.lock").exists():
-        # Dry-run lock upgrade against worker's configured approved feed + cooldown cutoff
         res = run(
             ["uv", "lock", "--upgrade", "--dry-run", "--exclude-newer", cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")],
             cwd=repo_dir,
             timeout=180,
         )
-        # Parse `Updated <pkg> v<old> -> v<new>` lines emitted by `uv lock --dry-run`
         for line in (res.stderr + "\n" + res.stdout).splitlines():
             m = re.search(r"Updated\s+([A-Za-z0-9_.-]+)\s+v?([^\s]+)\s+->\s+v?([^\s]+)", line)
             if not m:
                 continue
             pkg, old_v, new_v = m.group(1), m.group(2), m.group(3)
+            if f"deps/{pkg}-{new_v}" in closed_skip_refs:
+                continue
             pub = pypi_release_time(pkg, new_v)
             if pub is not None and pub > cutoff:
                 continue
-            candidate = {
+            outdated_candidates.append({
                 "kind": "uv_package",
                 "package": pkg,
                 "old_version": old_v,
                 "new_version": new_v,
                 "published_at_utc": pub.isoformat() if pub else None,
                 "is_major": is_major_bump(old_v, new_v),
-            }
-            break
+            })
+            if len(outdated_candidates) >= 15:
+                break
     elif (repo_dir / "package.json").exists() and (repo_dir / "package-lock.json").exists():
         res = run(["npm", "outdated", "--json"], cwd=repo_dir, timeout=180)
         if res.stdout.strip():
@@ -240,26 +266,69 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 want_v = str(info.get("wanted") or info.get("latest") or "")
                 if not cur_v or not want_v or cur_v == want_v:
                     continue
+                if f"deps/{pkg.replace('/', '-')}-{want_v}" in closed_skip_refs:
+                    continue
                 pub = npm_release_time(pkg, want_v)
                 if pub is not None and pub > cutoff:
                     continue
-                candidate = {
+                outdated_candidates.append({
                     "kind": "npm_package",
                     "package": pkg,
                     "old_version": cur_v,
                     "new_version": want_v,
                     "published_at_utc": pub.isoformat() if pub else None,
                     "is_major": is_major_bump(cur_v, want_v),
-                }
-                break
+                })
+                if len(outdated_candidates) >= 15:
+                    break
 
-    if candidate is None:
-        save_json(Path(args.state), state)
-        return emit("no_action")
-
-    state["candidate"] = candidate
+    snapshot = {
+        "checked_at_utc": state["checked_at_utc"],
+        "cooldown_cutoff_utc": state["cooldown_cutoff_utc"],
+        "repo_slug": repo_slug,
+        "has_pyproject": (repo_dir / "pyproject.toml").exists(),
+        "has_package_json": (repo_dir / "package.json").exists(),
+        "skipped_handled_prs": state["skipped_handled_prs"],
+        "skipped_closed_refs": sorted(closed_skip_refs),
+        "other_open_prs": other_open_prs[:20],
+        "unhandled_dependency_prs": unhandled_prs,
+        "eligible_outdated_packages": outdated_candidates,
+    }
+    if args.snapshot:
+        save_json(Path(args.snapshot), snapshot)
     save_json(Path(args.state), state)
-    return emit("needs_research" if candidate.get("is_major") else "fast_bump")
+
+    if not unhandled_prs and not outdated_candidates:
+        return emit("no_action")
+    return emit("candidates_ready")
+
+
+def cmd_check_triage(args: argparse.Namespace) -> int:
+    """Fail-closed deterministic validator for Tier 2 `TriageCandidate` output."""
+    state_path = Path(args.state)
+    state = load_json(state_path)
+    triage = load_json(Path(args.triage))
+    route = str(triage.get("route") or "").strip()
+    if route == "no_action":
+        state["triage"] = triage
+        save_json(state_path, state)
+        return emit("no_action")
+    if route not in ("small_deterministic", "large_goal_converge"):
+        state["triage_error"] = f"invalid or missing route: {route!r}"
+        save_json(state_path, state)
+        return emit("blocked")
+    cand = triage.get("candidate")
+    if not isinstance(cand, dict) or not cand.get("kind"):
+        state["triage_error"] = "missing valid candidate object in triage.json"
+        save_json(state_path, state)
+        return emit("blocked")
+    state["candidate"] = cand
+    state["triage"] = {
+        "route": route,
+        "rationale": str(triage.get("rationale") or "")[:500],
+    }
+    save_json(state_path, state)
+    return emit(route)
 
 
 def cmd_apply(args: argparse.Namespace) -> int:
@@ -381,10 +450,12 @@ def cmd_write_goal(args: argparse.Namespace) -> int:
     new_v = cand.get("new_version") or "target"
     repo_slug = state.get("repo_slug") or "target repository"
     err_excerpt = (
-        state.get("apply_error")
+        state.get("ci_failure_output")
+        or state.get("apply_error")
         or state.get("check_output_tail")
         or "\n".join(state.get("portability_violations") or [])
-        or "Major-version compatibility review required."
+        or (state.get("triage") or {}).get("rationale")
+        or "Compatibility review required."
     )
     goal_md = (
         f"# Dependency Maintenance Escalation: {pkg} ({old_v} -> {new_v})\n\n"
@@ -482,6 +553,10 @@ def cmd_publish(args: argparse.Namespace) -> int:
     if pr_num and repo_slug:
         watch = run(["gh", "pr", "checks", str(pr_num), "-R", repo_slug, "--watch"], timeout=600)
         state["ci_passed"] = (watch.returncode == 0)
+        if watch.returncode != 0:
+            state["ci_failure_output"] = (watch.stdout + "\n" + watch.stderr)[-2500:]
+        else:
+            state.pop("ci_failure_output", None)
         save_json(state_path, state)
         return emit("ci_pass" if watch.returncode == 0 else "ci_fail")
 
@@ -524,6 +599,7 @@ def cmd_close_ignored(args: argparse.Namespace) -> int:
     pr_num = (state.get("candidate") or {}).get("pr_number")
     reason = (state.get("decision") or {}).get("reason") or "Declined after compatibility verification."
     if repo_slug and pr_num:
+        run(["gh", "pr", "edit", str(pr_num), "-R", repo_slug, "--add-label", "resolve:handled"])
         run(["gh", "pr", "close", str(pr_num), "-R", repo_slug, "-c", f"Closing dependency PR: {reason}"])
     state["terminal_outcome"] = "IGNORED"
     save_json(state_path, state)
@@ -533,6 +609,11 @@ def cmd_close_ignored(args: argparse.Namespace) -> int:
 def cmd_record(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
+    if args.outcome == "BLOCKED":
+        repo_slug = state.get("repo_slug") or ""
+        pr_num = (state.get("candidate") or {}).get("pr_number")
+        if repo_slug and pr_num:
+            run(["gh", "pr", "edit", str(pr_num), "-R", repo_slug, "--add-label", "dep-blocked"])
     state["terminal_outcome"] = args.outcome
     state["recorded_at_utc"] = datetime.now(timezone.utc).isoformat()
     save_json(state_path, state)
@@ -548,7 +629,13 @@ def main() -> int:
     sp.add_argument("--repo-slug", default="")
     sp.add_argument("--cooldown-hours", type=int, default=72)
     sp.add_argument("--state", required=True)
+    sp.add_argument("--snapshot", default=".ai/dep_snapshot.json")
     sp.set_defaults(func=cmd_preflight)
+
+    st = sub.add_parser("check-triage")
+    st.add_argument("--state", required=True)
+    st.add_argument("--triage", default=".ai/triage.json")
+    st.set_defaults(func=cmd_check_triage)
 
     for name, fn in (
         ("apply", cmd_apply),

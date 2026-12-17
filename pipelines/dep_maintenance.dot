@@ -1,37 +1,62 @@
-// Hybrid deterministic-first dependency maintenance pipeline.
+// Right-priced 3-tier dependency maintenance pipeline.
 //
-// Design:
-//   - All discovery, 72h cooldown checks, handled-PR filtering, routine patch/minor
-//     bumps, portable lockfile verification, deterministic test runs, baseline
-//     comparisons, PR updates, and merge/label-ready handoffs run in $0.00
-//     deterministic `parallelogram` tool nodes.
-//   - Escalation (major bumps, lockfile conflicts, or verified new regressions)
-//     composes directly with Marc's independently hill-climbed and Lean-proved
-//     `builtin:goal_convergence_core` subgraph via `shape=folder` — zero vendored
-//     copy, zero drift — and routes strictly through non-bypassable deterministic
-//     `VerifyIndependentGate` before any PR publication or merge.
-//   - Every non-exit node has an unconditional fail-closed fallback edge and
-//     every `context.tool.last_line` edge requires `outcome=success`.
-//   - Formally verified by `dot-verify-py verify` (Layer 1) and
-//     `lean/DepMaintenance.lean` (Layer 3, zero `sorry` / `axiom`).
+// Tier 1 ($0.00 deterministic code — `parallelogram`):
+//   Approved-feed discovery, 72h original upstream cooldown, skipping handled
+//   (`ready-to-merge`, `resolve:handled`, `dep-blocked`, closed-ignored) PRs/versions,
+//   routine patch/minor apply & portable lockfile sanitization, frozen tests,
+//   detached-worktree baseline comparison, non-bypassable post-escalation
+//   verification, PR/CI watch, and squash-merge or `READY_PR` handoff.
+//
+// Tier 2 (~$0.02–$0.05 quick judgment — single non-looping `box` + fail-closed `CheckTriage`):
+//   Applies our dep-up principles (not crude semver heuristics): selects one
+//   coherent update or compatibility group, reconciles overlapping PRs/holds,
+//   checks manifest range policy & DTU/consumer needs, and routes to either
+//   `small_deterministic` or `large_goal_converge`. Skipped entirely on `no_action`.
+//
+// Tier 3 (Full Goal convergence — `shape=folder`, `builtin:goal_convergence_core`):
+//   Marc's independently hill-climbed & Lean-proved Goal Core, entered ONLY for
+//   changes judged `large_goal_converge` OR when deterministic apply/tests hit a
+//   lockfile conflict or verified new regression. Bounded by `max_pipeline_duration`
+//   and strictly gated behind deterministic `VerifyIndependentGate`.
 
 digraph dep_maintenance {
   graph [
-    goal="Deliver a verified dependency update (MERGED, READY_PR, IGNORED, NO_ACTION, or BLOCKED) with zero LLM spend on no-ops and clean patch/minor bumps, escalating only hard failures/majors into builtin:goal_convergence_core",
-    default_max_retry=0
+    goal="Right-priced dependency maintenance: $0 deterministic discovery & clean bumps, lightweight triage judgment, and Marc's builtin:goal_convergence_core only for large/risky or regressed updates",
+    default_max_retry=0,
+    max_pipeline_duration="25m",
+    model_stylesheet="
+      .triage { llm_provider: openai; llm_model: gpt-6-luna; reasoning_effort: medium; }
+    "
   ];
 
   Start [shape=Mdiamond, label="Start"];
   Exit  [shape=Msquare,  label="Exit"];
 
-  // ── 1. Deterministic Preflight & Discovery ($0.00) ────────────────────────
+  // ── Tier 1: Deterministic Preflight & Snapshot ($0.00) ────────────────────
   PreflightAndDiscover [
     shape=parallelogram,
-    label="Preflight & Discover ($0)",
-    tool_command="python3 scripts/dep_maintenance_cli.py preflight --cooldown-hours ${cooldown_hours:-72} --state .ai/dep_state.json"
+    label="Preflight & Snapshot ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py preflight --cooldown-hours ${cooldown_hours:-72} --state .ai/dep_state.json --snapshot .ai/dep_snapshot.json"
   ];
 
-  // ── 2. Deterministic Patch/Minor Happy Path ($0.00) ───────────────────────
+  // ── Tier 2: Lightweight Non-Looping Triage Judgment (~$0.02–$0.05) ────────
+  TriageCandidate [
+    shape=box,
+    class="triage",
+    label="Triage Size & Risk (Fast LLM)",
+    llm_provider="openai",
+    llm_model="gpt-6-luna",
+    max_retries=1,
+    prompt="You are a fast, single-pass dependency triage classifier. Do NOT edit repo files or run installs.\n\nRead `.ai/dep_snapshot.json` (open unhandled PRs, overlapping paths, outdated approved-feed packages older than 72h upstream, manifest range style, and transitive impact).\n\nApply our dependency-maintenance principles:\n1. Never classify purely by version label (a patch/0.x bump can have wide transitive blast radius; a major bump can be a trivial lockfile update).\n2. Select AT MOST ONE coherent eligible update or compatibility group, preferring useful existing open PRs while preserving competing human work and explicit holds.\n3. Choose route `small_deterministic` ONLY when: lockfile-only or already range-admitted, small blast radius, no breaking API/runtime signals, and native repo tests suffice without a DTU consumer check.\n4. Choose route `large_goal_converge` when: multi-package compatibility group, manifest upper-bound/minimum range decision, stale/conflicted PR, breaking release-note/migration signals, or worker-local DTU / consumer verification is warranted.\n5. Choose route `no_action` if every candidate is blocked by holds, overlap, or cooldown.\n\nWrite ONLY valid JSON to `.ai/triage.json`:\n{\"route\": \"small_deterministic\" | \"large_goal_converge\" | \"no_action\", \"candidate\": { ...selected candidate object from snapshot... }, \"rationale\": \"1-2 sentences\"}"
+  ];
+
+  CheckTriage [
+    shape=parallelogram,
+    label="Check Triage JSON ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py check-triage --state .ai/dep_state.json --triage .ai/triage.json"
+  ];
+
+  // ── Tier 1: Deterministic Fast Path ($0.00) ───────────────────────────────
   ApplyAndSanitizeLock [
     shape=parallelogram,
     label="Apply & Sanitize Lock ($0)",
@@ -50,7 +75,7 @@ digraph dep_maintenance {
     tool_command="python3 scripts/dep_maintenance_cli.py baseline --state .ai/dep_state.json"
   ];
 
-  // ── 3. Escalation into Marc's builtin:goal_convergence_core Subgraph ──────
+  // ── Tier 3: Full Goal Convergence (Marc's builtin:goal_convergence_core) ──
   WriteGoalCondition [
     shape=parallelogram,
     label="Write Goal Condition ($0)",
@@ -65,17 +90,26 @@ digraph dep_maintenance {
     "context.condition_file"=".ai/goal_condition.md"
   ];
 
-  // ── 4. Non-Bypassable Independent Deterministic Gate ($0.00) ──────────────
+  // ── Non-Bypassable Independent Deterministic Gate ($0.00) ─────────────────
   VerifyIndependentGate [
     shape=parallelogram,
     label="Verify Gate ($0)",
     tool_command="python3 scripts/dep_maintenance_cli.py verify --state .ai/dep_state.json --decision .ai/dep_decision.json"
   ];
 
-  // ── 5. Deterministic Publish, CI Wait & Merge-or-Label ($0.00) ────────────
-  PublishAndWaitCI [
+  // ── Deterministic Publish, CI Wait & Merge-or-Label ($0.00) ───────────────
+  // Split into PublishFastPR (pre-Goal: CI failure escalates to GoalConverge!)
+  // and PublishConvergedPR (post-Goal: CI failure fails closed to RecordBlocked)
+  // so CI-only regressions get full Goal convergence while preserving a strict DAG.
+  PublishFastPR [
     shape=parallelogram,
-    label="Publish PR & Wait CI ($0)",
+    label="Publish Fast PR & Wait CI ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py publish --state .ai/dep_state.json"
+  ];
+
+  PublishConvergedPR [
+    shape=parallelogram,
+    label="Publish Converged PR & Wait CI ($0)",
     tool_command="python3 scripts/dep_maintenance_cli.py publish --state .ai/dep_state.json"
   ];
 
@@ -85,7 +119,7 @@ digraph dep_maintenance {
     tool_command="python3 scripts/dep_maintenance_cli.py merge-or-label --state .ai/dep_state.json"
   ];
 
-  // ── 6. Closed Terminal Outcome Recorders ($0.00) ──────────────────────────
+  // ── Closed 5-Outcome Terminal Recorders ($0.00) ───────────────────────────
   RecordMerged [
     shape=parallelogram,
     label="Record MERGED",
@@ -119,31 +153,40 @@ digraph dep_maintenance {
   // ── Edges (Strict Total Routing + Fail-Closed Tool Guards + Acyclic DAG) ──
   Start -> PreflightAndDiscover;
 
-  PreflightAndDiscover -> RecordNoAction       [label="no_action",      condition="outcome=success && context.tool.last_line=no_action",      weight=3];
-  PreflightAndDiscover -> ApplyAndSanitizeLock [label="fast_bump",      condition="outcome=success && context.tool.last_line=fast_bump",      weight=2];
-  PreflightAndDiscover -> WriteGoalCondition   [label="needs_research", condition="outcome=success && context.tool.last_line=needs_research", weight=2];
+  PreflightAndDiscover -> RecordNoAction  [label="no_action",        condition="outcome=success && context.tool.last_line=no_action",        weight=3];
+  PreflightAndDiscover -> TriageCandidate [label="candidates_ready", condition="outcome=success && context.tool.last_line=candidates_ready", weight=2];
   PreflightAndDiscover -> RecordBlocked;
+
+  TriageCandidate -> CheckTriage;
+
+  CheckTriage -> RecordNoAction       [label="no_action",           condition="outcome=success && context.tool.last_line=no_action",           weight=3];
+  CheckTriage -> ApplyAndSanitizeLock [label="small_deterministic", condition="outcome=success && context.tool.last_line=small_deterministic", weight=2];
+  CheckTriage -> WriteGoalCondition   [label="large_goal_converge", condition="outcome=success && context.tool.last_line=large_goal_converge", weight=2];
+  CheckTriage -> RecordBlocked;
 
   ApplyAndSanitizeLock -> RunDeterministicChecks [label="applied", condition="outcome=success && context.tool.last_line=applied", weight=2];
   ApplyAndSanitizeLock -> WriteGoalCondition;
 
-  RunDeterministicChecks -> PublishAndWaitCI [label="pass", condition="outcome=success && context.tool.last_line=pass", weight=2];
+  RunDeterministicChecks -> PublishFastPR   [label="pass", condition="outcome=success && context.tool.last_line=pass", weight=2];
   RunDeterministicChecks -> BaselineCompare;
 
-  BaselineCompare -> PublishAndWaitCI   [label="baseline_also_fails", condition="outcome=success && context.tool.last_line=baseline_also_fails", weight=2];
+  BaselineCompare -> PublishFastPR      [label="baseline_also_fails", condition="outcome=success && context.tool.last_line=baseline_also_fails", weight=2];
   BaselineCompare -> WriteGoalCondition;
+
+  PublishFastPR -> MergeOrLabelReady  [label="ci_pass", condition="outcome=success && context.tool.last_line=ci_pass", weight=2];
+  PublishFastPR -> WriteGoalCondition;
 
   WriteGoalCondition -> GoalConverge  [label="ready", condition="outcome=success && context.tool.last_line=ready", weight=2];
   WriteGoalCondition -> RecordBlocked;
 
   GoalConverge -> VerifyIndependentGate;
 
-  VerifyIndependentGate -> PublishAndWaitCI [label="pass",   condition="outcome=success && context.tool.last_line=pass",   weight=3];
-  VerifyIndependentGate -> CloseIgnoredPR   [label="ignore", condition="outcome=success && context.tool.last_line=ignore", weight=2];
+  VerifyIndependentGate -> PublishConvergedPR [label="pass",   condition="outcome=success && context.tool.last_line=pass",   weight=3];
+  VerifyIndependentGate -> CloseIgnoredPR     [label="ignore", condition="outcome=success && context.tool.last_line=ignore", weight=2];
   VerifyIndependentGate -> RecordBlocked;
 
-  PublishAndWaitCI -> MergeOrLabelReady [label="ci_pass", condition="outcome=success && context.tool.last_line=ci_pass", weight=2];
-  PublishAndWaitCI -> RecordBlocked;
+  PublishConvergedPR -> MergeOrLabelReady [label="ci_pass", condition="outcome=success && context.tool.last_line=ci_pass", weight=2];
+  PublishConvergedPR -> RecordBlocked;
 
   MergeOrLabelReady -> RecordMerged  [label="merged",   condition="outcome=success && context.tool.last_line=merged",   weight=3];
   MergeOrLabelReady -> RecordReadyPR [label="ready_pr", condition="outcome=success && context.tool.last_line=ready_pr", weight=2];
