@@ -4,7 +4,7 @@
   Kernel-checked Lean 4 formal verification of `pipelines/dep_maintenance.dot`
   (right-priced 3-tier dependency maintenance pipeline: $0 deterministic code,
   lightweight single-pass `TriageCandidate` judgment, and Marc's hill-climbed
-  `builtin:goal_convergence_core` subgraph).
+  `$goal_core_path` Goal Core subgraph).
 
   Zero external dependencies (Lean 4.36.0 stdlib only).
   Kernel purity: zero `sorry`, zero custom `axiom`, zero `native_decide`.
@@ -16,7 +16,7 @@
     4. `triage_cannot_bypass_check_triage`       — Tier 2 LLM judgment MUST pass fail-closed deterministic CheckTriage
     5. `small_deterministic_zero_goal_converge`  — clean small bumps visit 0 GoalConverge escalations
     6. `refused_merge_terminates_ready_pr`       — HTTP 403 / REVIEW_REQUIRED exits READY_PR (no retry trap)
-    7. `goal_converge_cannot_bypass_verify_gate` — builtin:goal_convergence_core MUST pass VerifyIndependentGate
+    7. `goal_converge_cannot_bypass_verify_gate` — $goal_core_path MUST pass VerifyIndependentGate
     8. `path_at_most_one_triage` & `path_at_most_one_goal_converge` — strict DAG ⇒ guaranteed termination & hard caps
     9. `closed_terminal_outcome_partition`       — Exit is entered ONLY via the 5 explicit terminal recorders
 -/

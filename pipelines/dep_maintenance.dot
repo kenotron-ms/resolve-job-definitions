@@ -13,7 +13,7 @@
 //   checks manifest range policy & DTU/consumer needs, and routes to either
 //   `small_deterministic` or `large_goal_converge`. Skipped entirely on `no_action`.
 //
-// Tier 3 (Full Goal convergence — `shape=folder`, `builtin:goal_convergence_core`):
+// Tier 3 (Full Goal convergence — `shape=folder`, `$goal_core_path`):
 //   Marc's independently hill-climbed & Lean-proved Goal Core, entered ONLY for
 //   changes judged `large_goal_converge` OR when deterministic apply/tests hit a
 //   lockfile conflict or verified new regression. Bounded by `max_pipeline_duration`
@@ -21,7 +21,7 @@
 
 digraph dep_maintenance {
   graph [
-    goal="Right-priced dependency maintenance: $0 deterministic discovery & clean bumps, lightweight triage judgment, and Marc's builtin:goal_convergence_core only for large/risky or regressed updates",
+    goal="Right-priced dependency maintenance: $0 deterministic discovery & clean bumps, lightweight triage judgment, and Marc's $goal_core_path Goal Core only for large/risky or regressed updates",
     default_max_retry=0,
     max_pipeline_duration="25m",
     model_stylesheet="
@@ -75,7 +75,7 @@ digraph dep_maintenance {
     tool_command="python3 scripts/dep_maintenance_cli.py baseline --state .ai/dep_state.json"
   ];
 
-  // ── Tier 3: Full Goal Convergence (Marc's builtin:goal_convergence_core) ──
+  // ── Tier 3: Full Goal Convergence (Marc's $goal_core_path) ──
   WriteGoalCondition [
     shape=parallelogram,
     label="Write Goal Condition ($0)",
@@ -84,8 +84,8 @@ digraph dep_maintenance {
 
   GoalConverge [
     shape=folder,
-    label="Goal Converge (builtin:goal_convergence_core)",
-    dot_file="builtin:goal_convergence_core",
+    label="Goal Converge ($goal_core_path)",
+    dot_file="$goal_core_path",
     "context.goal_condition_file"=".ai/goal_condition.md",
     "context.condition_file"=".ai/goal_condition.md"
   ];
