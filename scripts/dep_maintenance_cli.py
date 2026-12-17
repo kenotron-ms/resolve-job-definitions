@@ -793,13 +793,18 @@ def cmd_publish(args: argparse.Namespace) -> int:
     branch = cur_branch if (cur_branch and cur_branch != "HEAD") else (cand.get("branch") or "")
     head_sha = run(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
     cand["tested_head_sha"] = head_sha
-    existing_pr_unchanged = (
+    # If this is an existing PR and we either made no commit on its head OR GoalConverge verified on a shared
+    # workspace head_ref without modifying the existing PR branch, verify CI & merge/label the existing PR directly
+    # rather than colliding on a shared branch push.
+    existing_pr_direct = (
         cand.get("kind") == "existing_pr"
-        and not made_commit
-        and bool(cand.get("head_sha"))
-        and head_sha == cand.get("head_sha")
+        and bool(cand.get("pr_number"))
+        and (
+            (not made_commit and bool(cand.get("head_sha")) and head_sha == cand.get("head_sha"))
+            or (branch == "codex/resolve-dependency-maintenance")
+        )
     )
-    if not existing_pr_unchanged:
+    if not existing_pr_direct:
         push = run(["git", "push", "-u", "origin", branch], cwd=repo_dir)
         if push.returncode != 0:
             state["publish_error"] = push.stderr[-1000:]
@@ -808,9 +813,6 @@ def cmd_publish(args: argparse.Namespace) -> int:
         cand["branch"] = branch
 
     pr_num = cand.get("pr_number")
-    # If GoalConverge committed on a different authorized branch than an existing PR, open a PR for the new branch if none exists
-    if pr_num and not existing_pr_unchanged and branch and cand.get("kind") == "existing_pr" and branch != cand.get("pr_branch", branch):
-        pr_num = None
     if not pr_num and repo_slug:
         title = cand.get("title") or f"chore(deps): update {cand.get('package', 'dependency')} to {cand.get('new_version', '')}".strip()
         body = (
@@ -830,13 +832,15 @@ def cmd_publish(args: argparse.Namespace) -> int:
             pr_num = cand["pr_number"]
 
     if pr_num and repo_slug:
-        ci_ok, ci_out = check_pr_ci(repo_slug, int(pr_num), cand.get("head_sha") if existing_pr_unchanged else head_sha)
+        ci_ok, ci_out = check_pr_ci(repo_slug, int(pr_num), cand.get("head_sha") if existing_pr_direct else head_sha)
         state["ci_passed"] = ci_ok
         state["ci_check_summary"] = ci_out[-1000:]
         if not ci_ok:
             state["ci_failure_output"] = ci_out[-2500:]
         else:
             state.pop("ci_failure_output", None)
+        if existing_pr_direct and cand.get("head_sha"):
+            cand["tested_head_sha"] = cand["head_sha"]
         save_json(state_path, state)
         return emit("ci_pass" if ci_ok else "ci_fail")
 
