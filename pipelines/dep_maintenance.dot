@@ -36,7 +36,7 @@ digraph dep_maintenance {
   PreflightAndDiscover [
     shape=parallelogram,
     label="Preflight & Snapshot ($0)",
-    tool_command="mkdir -p .ai && (if [ -f scripts/dep_maintenance_cli.py ]; then cp scripts/dep_maintenance_cli.py .ai/dep_maintenance_cli.py; else curl -fsSL https://raw.githubusercontent.com/kenotron-ms/resolve-job-definitions/e1ea8e33f07dc89766e540f41944349e957dec8b/scripts/dep_maintenance_cli.py -o .ai/dep_maintenance_cli.py && printf '85fd24e78f3cf4ba6b9586ee5e89601f552fed17115db188f491bba625e5b595  .ai/dep_maintenance_cli.py\\n' | sha256sum -c - >/dev/null; fi) && python3 .ai/dep_maintenance_cli.py preflight --cooldown-hours ${cooldown_hours:-72} --state .ai/dep_state.json --snapshot .ai/dep_snapshot.json"
+    tool_command="mkdir -p .ai && (if [ -f scripts/dep_maintenance_cli.py ]; then cp scripts/dep_maintenance_cli.py .ai/dep_maintenance_cli.py; else curl -fsSL https://raw.githubusercontent.com/kenotron-ms/resolve-job-definitions/915ba3a396731366e996b37f9112a8d028f6c07b/scripts/dep_maintenance_cli.py -o .ai/dep_maintenance_cli.py && printf '4cbb9fccaa2864fbe58ca2459523c07d35c769bc611062b5d877fecd9b0fb959  .ai/dep_maintenance_cli.py\\n' | sha256sum -c - >/dev/null; fi) && python3 .ai/dep_maintenance_cli.py preflight --cooldown-hours ${cooldown_hours:-72} --state .ai/dep_state.json --snapshot .ai/dep_snapshot.json"
   ];
 
   // ── Tier 2: Lightweight Non-Looping Triage Judgment (~$0.02–$0.05) ────────
