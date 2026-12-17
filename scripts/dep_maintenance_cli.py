@@ -175,8 +175,28 @@ def closed_ignored_or_blocked_branches(repo_slug: str) -> set[str]:
     return out
 
 
+def ensure_ai_excluded(repo_dir: Path) -> None:
+    """Keep `.ai/` working files out of `git status` and PR diffs."""
+    git_dir_res = run(["git", "rev-parse", "--git-dir"], cwd=repo_dir)
+    if git_dir_res.returncode != 0 or not git_dir_res.stdout.strip():
+        return
+    git_dir = Path(git_dir_res.stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = (repo_dir / git_dir).resolve()
+    exclude_file = git_dir / "info" / "exclude"
+    try:
+        exclude_file.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
+        if ".ai/" not in existing.splitlines():
+            sep = "" if (not existing or existing.endswith("\n")) else "\n"
+            exclude_file.write_text(f"{existing}{sep}.ai/\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     repo_dir = Path(args.repo).resolve()
+    ensure_ai_excluded(repo_dir)
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=args.cooldown_hours)
     repo_slug = args.repo_slug or detect_repo_slug(repo_dir)
@@ -439,7 +459,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
 
 def cmd_write_goal(args: argparse.Namespace) -> int:
     """Deterministically generate a focused single-candidate .ai/goal_condition.md
-    for `builtin:goal_convergence_core` from `.ai/dep_state.json`.
+    for `$goal_core_path` from `.ai/dep_state.json`.
     """
     state = load_json(Path(args.state))
     cand = state.get("candidate") or {}
@@ -517,11 +537,12 @@ def cmd_publish(args: argparse.Namespace) -> int:
     repo_slug = state.get("repo_slug") or detect_repo_slug(repo_dir)
     cand = state.get("candidate") or {}
 
-    # Commit any dirty lock/manifest changes cleanly
-    diff = run(["git", "status", "--porcelain"], cwd=repo_dir).stdout.strip()
-    if diff:
+    # Commit any dirty tracked lock/manifest changes cleanly (never staging .ai/)
+    ensure_ai_excluded(repo_dir)
+    run(["git", "add", "-u"], cwd=repo_dir)
+    staged = run(["git", "diff", "--cached", "--quiet"], cwd=repo_dir)
+    if staged.returncode != 0:
         title = cand.get("title") or f"chore(deps): update {cand.get('package', 'dependency')} to {cand.get('new_version', '')}".strip()
-        run(["git", "add", "-u"], cwd=repo_dir)
         run(["git", "commit", "-m", title], cwd=repo_dir)
 
     branch = cand.get("branch") or run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir).stdout.strip()
