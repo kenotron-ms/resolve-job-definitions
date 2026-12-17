@@ -5,10 +5,11 @@
 //     bumps, portable lockfile verification, deterministic test runs, baseline
 //     comparisons, PR updates, and merge/label-ready handoffs run in $0.00
 //     deterministic `parallelogram` tool nodes.
-//   - Exactly ONE frontier LLM node (`ResearchAndFix`, shape=box) exists in the
-//     graph, invoked ONLY for major-version bumps or verified new regressions,
-//     and strictly gated behind `VerifyIndependentGate` (shape=parallelogram)
-//     so an LLM can never self-certify a broken lockfile or failing test.
+//   - Escalation (major bumps, lockfile conflicts, or verified new regressions)
+//     composes directly with Marc's independently hill-climbed and Lean-proved
+//     `builtin:goal_convergence_core` subgraph via `shape=folder` — zero vendored
+//     copy, zero drift — and routes strictly through non-bypassable deterministic
+//     `VerifyIndependentGate` before any PR publication or merge.
 //   - Every non-exit node has an unconditional fail-closed fallback edge and
 //     every `context.tool.last_line` edge requires `outcome=success`.
 //   - Formally verified by `dot-verify-py verify` (Layer 1) and
@@ -16,12 +17,8 @@
 
 digraph dep_maintenance {
   graph [
-    goal="Deliver a verified dependency update (MERGED, READY_PR, IGNORED, NO_ACTION, or BLOCKED) with zero LLM spend on no-ops and clean patch/minor bumps",
-    default_max_retry=0,
-    model_stylesheet="
-      * { llm_provider: openai; llm_model: gpt-6.1-sol; reasoning_effort: high; }
-      .research { llm_provider: openai; llm_model: gpt-6.1-sol; reasoning_effort: high; }
-    "
+    goal="Deliver a verified dependency update (MERGED, READY_PR, IGNORED, NO_ACTION, or BLOCKED) with zero LLM spend on no-ops and clean patch/minor bumps, escalating only hard failures/majors into builtin:goal_convergence_core",
+    default_max_retry=0
   ];
 
   Start [shape=Mdiamond, label="Start"];
@@ -53,13 +50,19 @@ digraph dep_maintenance {
     tool_command="python3 scripts/dep_maintenance_cli.py baseline --state .ai/dep_state.json"
   ];
 
-  // ── 3. Bounded Frontier LLM Escalation (ONLY on major bump / regression) ──
-  ResearchAndFix [
-    shape=box,
-    class="research",
-    label="Research & Fix (LLM)",
-    max_retries=1,
-    prompt="You are invoked ONLY because deterministic dependency maintenance encountered a major-version bump, lockfile conflict, or verified new test regression.\n\nRead `.ai/dep_state.json` for the exact single selected repository, package, old/new version, approved-feed metadata, and failing command output.\n\nRules:\n1. Stay strictly within dependency-only changes on the single selected candidate.\n2. Keep committed manifests and lockfiles portable (canonical public PyPI/npm URLs; no private feed URLs or machine settings).\n3. Either fix the dependency-only issue and commit the candidate, OR write `{\"decision\": \"ignore\", \"reason\": \"...\", \"reconsider_when\": \"...\"}` to `.ai/dep_decision.json` if the upgrade requires breaking application migration beyond dependency-only scope, OR write `{\"decision\": \"blocked\", \"reason\": \"...\", \"owner\": \"...\"}` to `.ai/dep_decision.json` on an external blocker.\n4. Do not merge or close PRs directly; `VerifyIndependentGate` independently verifies your committed candidate."
+  // ── 3. Escalation into Marc's builtin:goal_convergence_core Subgraph ──────
+  WriteGoalCondition [
+    shape=parallelogram,
+    label="Write Goal Condition ($0)",
+    tool_command="python3 scripts/dep_maintenance_cli.py write-goal --state .ai/dep_state.json --out .ai/goal_condition.md"
+  ];
+
+  GoalConverge [
+    shape=folder,
+    label="Goal Converge (builtin:goal_convergence_core)",
+    dot_file="builtin:goal_convergence_core",
+    "context.goal_condition_file"=".ai/goal_condition.md",
+    "context.condition_file"=".ai/goal_condition.md"
   ];
 
   // ── 4. Non-Bypassable Independent Deterministic Gate ($0.00) ──────────────
@@ -118,19 +121,22 @@ digraph dep_maintenance {
 
   PreflightAndDiscover -> RecordNoAction       [label="no_action",      condition="outcome=success && context.tool.last_line=no_action",      weight=3];
   PreflightAndDiscover -> ApplyAndSanitizeLock [label="fast_bump",      condition="outcome=success && context.tool.last_line=fast_bump",      weight=2];
-  PreflightAndDiscover -> ResearchAndFix       [label="needs_research", condition="outcome=success && context.tool.last_line=needs_research", weight=2];
+  PreflightAndDiscover -> WriteGoalCondition   [label="needs_research", condition="outcome=success && context.tool.last_line=needs_research", weight=2];
   PreflightAndDiscover -> RecordBlocked;
 
   ApplyAndSanitizeLock -> RunDeterministicChecks [label="applied", condition="outcome=success && context.tool.last_line=applied", weight=2];
-  ApplyAndSanitizeLock -> ResearchAndFix;
+  ApplyAndSanitizeLock -> WriteGoalCondition;
 
   RunDeterministicChecks -> PublishAndWaitCI [label="pass", condition="outcome=success && context.tool.last_line=pass", weight=2];
   RunDeterministicChecks -> BaselineCompare;
 
-  BaselineCompare -> PublishAndWaitCI [label="baseline_also_fails", condition="outcome=success && context.tool.last_line=baseline_also_fails", weight=2];
-  BaselineCompare -> ResearchAndFix;
+  BaselineCompare -> PublishAndWaitCI   [label="baseline_also_fails", condition="outcome=success && context.tool.last_line=baseline_also_fails", weight=2];
+  BaselineCompare -> WriteGoalCondition;
 
-  ResearchAndFix -> VerifyIndependentGate;
+  WriteGoalCondition -> GoalConverge  [label="ready", condition="outcome=success && context.tool.last_line=ready", weight=2];
+  WriteGoalCondition -> RecordBlocked;
+
+  GoalConverge -> VerifyIndependentGate;
 
   VerifyIndependentGate -> PublishAndWaitCI [label="pass",   condition="outcome=success && context.tool.last_line=pass",   weight=3];
   VerifyIndependentGate -> CloseIgnoredPR   [label="ignore", condition="outcome=success && context.tool.last_line=ignore", weight=2];

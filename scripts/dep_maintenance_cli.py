@@ -368,6 +368,49 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     return emit("new_regression" if base_ok else "baseline_also_fails")
 
 
+def cmd_write_goal(args: argparse.Namespace) -> int:
+    """Deterministically generate a focused single-candidate .ai/goal_condition.md
+    for `builtin:goal_convergence_core` from `.ai/dep_state.json`.
+    """
+    state = load_json(Path(args.state))
+    cand = state.get("candidate") or {}
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pkg = cand.get("package") or cand.get("title") or "selected dependency"
+    old_v = cand.get("old_version") or "current"
+    new_v = cand.get("new_version") or "target"
+    repo_slug = state.get("repo_slug") or "target repository"
+    err_excerpt = (
+        state.get("apply_error")
+        or state.get("check_output_tail")
+        or "\n".join(state.get("portability_violations") or [])
+        or "Major-version compatibility review required."
+    )
+    goal_md = (
+        f"# Dependency Maintenance Escalation: {pkg} ({old_v} -> {new_v})\n\n"
+        f"## Outcome\n"
+        f"For the single selected candidate `{pkg}` (`{old_v}` -> `{new_v}`) in `{repo_slug}`, "
+        f"either commit a verified dependency-only update with portable committed manifests/lockfiles "
+        f"and passing repository checks, OR write an evidence-backed `ignore` decision to "
+        f"`.ai/dep_decision.json` (`{{\"decision\": \"ignore\", \"reason\": \"...\", \"reconsider_when\": \"...\"}}`) "
+        f"if upgrading requires breaking application changes beyond dependency-only scope, "
+        f"OR write a `blocked` decision (`{{\"decision\": \"blocked\", \"reason\": \"...\", \"owner\": \"...\"}}`) "
+        f"naming the exact external blocker.\n\n"
+        f"## Context\n"
+        f"- Cooldown cutoff (UTC): `{state.get('cooldown_cutoff_utc')}`\n"
+        f"- State file: `{args.state}`\n"
+        f"- Triggering deterministic failure / reason:\n\n"
+        f"```\n{str(err_excerpt)[-1500:]}\n```\n\n"
+        f"## Scope-outs\n"
+        f"- Do not switch to a second dependency or modify unrelated source code.\n"
+        f"- Keep private feed URLs and machine settings out of committed manifests and lockfiles.\n"
+        f"- Do not merge or close PRs directly; the outer deterministic `VerifyIndependentGate` "
+        f"independently verifies the committed candidate before PR publication or closure.\n"
+    )
+    out_path.write_text(goal_md, encoding="utf-8")
+    return emit("ready")
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     """Non-bypassable independent deterministic verification gate after LLM node."""
     state_path = Path(args.state)
@@ -518,6 +561,11 @@ def main() -> int:
         s = sub.add_parser(name)
         s.add_argument("--state", required=True)
         s.set_defaults(func=fn)
+
+    sw = sub.add_parser("write-goal")
+    sw.add_argument("--state", required=True)
+    sw.add_argument("--out", default=".ai/goal_condition.md")
+    sw.set_defaults(func=cmd_write_goal)
 
     sv = sub.add_parser("verify")
     sv.add_argument("--state", required=True)
