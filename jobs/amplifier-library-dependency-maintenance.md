@@ -15,6 +15,8 @@ job:
     registry: approved
     package_root: "."
     package_scope: "the root Python library and its maintained Python library/module projects, with one coherent selected dependency group for the entire repository"
+    feed_context: "Use the configured approved package feed for all registry metadata, resolution, downloads and installs during screening, build and test, including inside the worker-local DTU. Keep credentials out of committed files and public evidence."
+    repo_notes: "Re-read current pyproject.toml declarations, README support statements and maintained CI workflows before selecting finite artifact targets and running the repository's documented install, lint and test checks."
   params:
     pipeline: goal
     delivery_mode: handback
@@ -75,25 +77,72 @@ job:
       Resolve dependencies from {{vars.package_root}} in {{builtin.repos | csv}}.
       Respect the repository's module layout, extras and root checks. Never
       create a root lockfile for a nested package. Keep supporting checkouts
-      outside the update scope. Test the package as
-      installed by a consumer, including its supported dependency ranges.
-      Use an isolated worker-local environment. Follow the repository's install,
-      build and test instructions. Keep its trust configuration and registry
-      policy intact. Check the actual committed candidate with a frozen install
-      where supported. Record the base, candidate commit, commands and results.
+      outside the update scope. Test the package as installed by a consumer,
+      including its supported dependency ranges.
 
-      Preserve portable manifest and lockfile sources. Keep private feed locations
-      and machine settings out of committed files. Compare hashes, source identity,
-      markers, wheels and source distributions with the baseline for unchanged
-      packages. Preserve coverage across supported platforms and Python versions.
-      Keep native npm integrity values and verified public artifact URLs. Explain
-      any lost artifact or changed source. Recheck the committed result after edits.
+      Package sources, cooldown and portable committed locks
+      {{vars.feed_context}}
+      Feed restore configuration and committed source locators are separate.
+      Keep private feed locations and machine settings out of committed files.
+      For Python `uv.lock` files, preserve canonical public PyPI source records
+      (`https://pypi.org/simple` and `files.pythonhosted.org` wheel/sdist URLs,
+      hashes and sizes) when updating through an approved upstream feed rather
+      than writing internal feed URLs into committed locks; compare hashes,
+      source identity, markers, wheels and source distributions with the
+      baseline for unchanged packages. For proven public npm artifacts, preserve
+      canonical `https://registry.npmjs.org/` locators and native integrity
+      values. Explain any lost artifact or changed source and recheck the exact
+      committed bytes after edits.
 
-      Reproduce suspected regressions on the unchanged base with the same setup.
-      Correct a new regression within this dependency change. Record pre-existing
-      failures separately with reproduction steps and any existing issue. Preserve
-      required checks. Report missing evidence honestly. Retain the candidate,
-      evidence and cleanup result, then remove only resources owned by this run.
+      Original upstream version publication timestamps are distinct from each
+      artifact's feed ingestion/save time; `uv --exclude-newer` filters
+      individual files. Do not let recent feed-save timestamps silently prune
+      supported wheels/sdists for an already eligible version, and preserve
+      still-valid accepted artifact records for unchanged exact
+      package/version/source entries. Establish original upstream publication
+      age using the configured feed metadata or supported upstream metadata
+      helper without bypassing the {{vars.cooldown_hours}}-hour cooldown.
+
+      Worker-local DTU, CA trust and consumer verification
+      Use an isolated worker-local DTU environment following the repository's
+      install, build and test instructions. Preserve complete certificate trust
+      in the DTU profile by supplying the worker's configured public CA bundle
+      via `build.additional_contexts` alongside the DTU gateway CA and image
+      system roots (public CERTIFICATE material only; no private keys or
+      credentials), setting `SSL_CERT_FILE`/`GIT_SSL_CAINFO` and `uv` system
+      certificate trust. Where a real HTTP/2 stream error occurs, a supported
+      HTTP/1.1 client setting may be used with the same HTTPS origin and TLS
+      verification.
+
+      Exercise the candidate library through a real Amplifier consumer in the
+      owned DTU. If model-backed Reality Check cannot run because a required
+      model provider connection is unavailable in this project, record that
+      limitation honestly and complete the deterministic DTU consumer install
+      and test verification rather than silently claiming a model-backed pass
+      or stalling indefinitely.
+
+      Cross-target lock verification and baseline comparison
+      Before marking a changed Python lock ready, derive the relevant
+      interpreter/OS/architecture combinations from the repository's current
+      package support declarations and maintained CI, and verify the exact
+      committed candidate with a frozen install/dry target selection where
+      supported (without creating a lockfile if the repository does not commit
+      one). Reproduce suspected regressions on unchanged `main` with the same
+      setup; record pre-existing baseline failures separately with reproduction
+      steps and any existing issue. Keep PR titles clean and human-readable
+      (e.g. `chore(deps): update <package> to <version>`, avoiding internal
+      feed wording such as `to saved <version>`).
+
+      Workspace finalization, proof and cleanup
+      Where `.ai/goal_workspace_manifest.json` exists, return the selected
+      checkout and any declared child repositories to their declared `head_ref`
+      with `checkout_sha` retained as an ancestor before finalization. Compute
+      proof hashes programmatically with `hashlib` and serialize JSON
+      programmatically. Retain the candidate, evidence and cleanup result, then
+      remove only resources owned by this run.
+
+      Repository-specific application
+      {{vars.repo_notes}}
 ---
 # Amplifier library dependency updates
 

@@ -32,8 +32,10 @@ job:
       For selected changes verify the relevant locked install, test/lint/build checks, affected CLI or public library
       behavior, and exact-head CI required by the repo. Use bounded isolated integration when an affected contract
       requires it; distinguish existing baseline failures from regressions. Verify final PR readback independently.
-      Open or update a dependency-only PR through the supported repository authority only when needed. If a current
-      base, branch grant, or required check cannot be verified, record the exact blocker rather than working around it.
+      Open or update a dependency-only PR through the supported repository authority only when needed. Use clean,
+      human-readable PR titles such as `chore(deps): update <package> to <version>` (avoid internal feed wording like
+      `to saved <version>`). If a current base, branch grant, or required check cannot be verified, record the exact
+      blocker rather than working around it.
 
       ## Done when
       For each selected item report package/version, disposition, exact PR link and head/base when applicable,

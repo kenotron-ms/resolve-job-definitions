@@ -13,6 +13,8 @@ job:
     cooldown_hours: 72
     project_name: "Gemini Provider"
     test_policy: "requires no paid model calls or live Gemini credentials."
+    ci_notes: "Read the current README.md, AGENTS.md, CONTRIBUTING.md and applicable subtree guidance before changes. Follow the repository's existing non-live CI workflow and test selection. Refresh this observation against current main at execution time. This context does not request a Digital Twin Universe deployment, live model call, application release or infrastructure change."
+    workspace_notes: "Work, test and publish only the selected target repository. Before finalization retain its declared head_ref, checkout ancestry and clean status. If the workspace uses a coordination root with a single child submodule, source_commit records the coordination-root HEAD while delivery-manifest.json separately records the exact tested child, PR head and merge SHA."
   params:
     pipeline: goal
     delivery_mode: handback
@@ -86,11 +88,51 @@ job:
       affected workflow files and directly required workflow tests. Leave package
       locks, release configuration, application code and Dependabot settings alone.
 
+      Relevant CI and repository guidance
+      {{vars.ci_notes}}
+
+      Workspace preparation
+      {{vars.workspace_notes}}
+
+      Canonical PR handoff labels
+      Use `resolve:handled` as the processed-PR marker. At run start inspect open
+      action-update PR metadata for {{builtin.repos | csv}}. If one is labeled
+      `resolve:handled`, report the existing handoff as `NO_ACTION` and stop
+      without further processing or another action-update PR. For new successful
+      work, use `ready-to-merge` to identify a verified passing PR awaiting manual
+      merge because merge rights or repository rules prevent automatic merge, and
+      apply `resolve:handled` at the successful handoff. Keep the two meanings
+      distinct. Do not mark a failed or incomplete candidate handled. Remove
+      `ready-to-merge` before a head change or if checks stop passing. Keep
+      uncertain publication operations separate from a confirmed refusal:
+      reconcile the original effect before a dependent mutation and never replay
+      a push, PR creation or merge just to obtain logs.
+
+      Existing PR base-reference reconciliation
+      When qualifying an unhandled existing PR, compare the actual GitHub PR file
+      list with the allowed workflow/test scope and the candidate diff against
+      independently observed current `main`. An existing PR can retain an older
+      recorded base SHA after its head integrates current `main`. If that stale
+      base makes its file list include unrelated changes while the
+      current-main-to-tested-head comparison is correctly scoped, refresh the
+      already-selected base reference using the supported update-PR API and the
+      observed `base.ref` (`main`), preserving the exact tested head.
+      Independently read back the base SHA, unchanged head and PR file list before
+      applying readiness or handled labels. Do not retarget to another branch,
+      force-push history or claim a broad PR is scoped merely because a local
+      comparison is narrow.
+
+      Proof and delivery reporting
+      Retain useful nonempty verification evidence under `.ai/goal_proof` using
+      the existing Goal proof collector (structured JSON records per command with
+      actual command, UTC observation time, exit status, stdout and stderr, plus
+      `delivery-manifest.json` and programmatically hashed `selection.json`).
       Lead the report with the observed result and next action. Include affected
       workflows, old and new versions, upstream links, tested commit and checks.
       Put timestamps, full hashes and matching JSON in a collapsed evidence
       section. For authorized publication, update one status comment in place
-      as results arrive. Keep local evidence private and clean up owned resources.
+      as results arrive. Keep private run IDs and proof paths out of public PR
+      text and clean up owned resources.
 ---
 # Single repository GitHub Actions SHA pinning
 
