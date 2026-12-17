@@ -128,7 +128,7 @@ def sanitize_npm_lock_urls(repo_dir: Path) -> bool:
 def open_dependency_prs(repo_slug: str) -> list[dict[str, Any]]:
     res = run([
         "gh", "pr", "list", "-R", repo_slug, "--state", "open", "--limit", "50",
-        "--json", "number,title,headRefName,headRefOid,isDraft,labels,author,mergeStateStatus,reviewDecision,url",
+        "--json", "number,title,headRefName,headRefOid,isDraft,labels,author,mergeStateStatus,reviewDecision,url,files",
     ])
     if res.returncode != 0 or not res.stdout.strip():
         return []
@@ -194,26 +194,60 @@ def ensure_ai_excluded(repo_dir: Path) -> None:
         pass
 
 
-def cmd_preflight(args: argparse.Namespace) -> int:
-    repo_dir = Path(args.repo).resolve()
+def discover_repo_targets(workspace_root: Path, explicit_slug: str = "") -> list[dict[str, str]]:
+    """Return list of {repo_slug, repo_path, repo_dir} for either a multi-repo Goal workspace or a single repo."""
+    wm_path = workspace_root / ".ai" / "goal_workspace_manifest.json"
+    if wm_path.exists():
+        wm = load_json(wm_path)
+        rows = wm.get("repositories")
+        if isinstance(rows, list) and rows:
+            targets: list[dict[str, str]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                rel = str(row.get("path") or "").strip()
+                slug = str(row.get("repository") or "").strip()
+                if not rel or not slug:
+                    continue
+                cdir = (workspace_root / rel).resolve()
+                if cdir.is_dir() and (cdir / ".git").exists():
+                    targets.append({"repo_slug": slug, "repo_path": rel, "repo_dir": str(cdir)})
+            if targets:
+                return targets
+    return [{
+        "repo_slug": explicit_slug or detect_repo_slug(workspace_root),
+        "repo_path": ".",
+        "repo_dir": str(workspace_root),
+    }]
+
+
+def find_project_subdirs(repo_dir: Path) -> list[Path]:
+    """Return repo_dir plus any immediate subdirs (e.g., web/, viewport/) that host pyproject.toml or package.json."""
+    dirs: list[Path] = [repo_dir]
+    skip = {".git", ".ai", ".venv", "node_modules", "dist", "build", "__pycache__"}
+    try:
+        for child in sorted(repo_dir.iterdir()):
+            if not child.is_dir() or child.name in skip or child.name.startswith("."):
+                continue
+            if (child / "package.json").exists() and (child / "package-lock.json").exists():
+                dirs.append(child)
+            elif (child / "pyproject.toml").exists() and (child / "uv.lock").exists():
+                dirs.append(child)
+    except OSError:
+        pass
+    return dirs
+
+
+def scan_repo_candidates(
+    repo_dir: Path,
+    repo_slug: str,
+    repo_path: str,
+    cutoff: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[str]]:
     ensure_ai_excluded(repo_dir)
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=args.cooldown_hours)
-    repo_slug = args.repo_slug or detect_repo_slug(repo_dir)
-
-    state: dict[str, Any] = {
-        "checked_at_utc": now.isoformat(),
-        "cooldown_hours": args.cooldown_hours,
-        "cooldown_cutoff_utc": cutoff.isoformat(),
-        "repo_dir": str(repo_dir),
-        "repo_slug": repo_slug,
-        "skipped_handled_prs": [],
-        "candidate": None,
-    }
-
-    # 1. Inspect existing open PRs; skip anything already labeled ready-to-merge / resolve:handled / dep-blocked / do-not-merge
     prs = open_dependency_prs(repo_slug) if repo_slug else []
     closed_skip_refs = closed_ignored_or_blocked_branches(repo_slug)
+    skipped_handled: list[dict[str, Any]] = []
     unhandled_prs: list[dict[str, Any]] = []
     other_open_prs: list[dict[str, Any]] = []
     for pr in prs:
@@ -225,100 +259,166 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             or author in ("app/dependabot", "dependabot", "app/amplifier-resolve", "amplifier-resolve")
         )
         if not is_dep:
-            other_open_prs.append({"number": pr["number"], "title": pr.get("title"), "branch": pr.get("headRefName")})
+            other_open_prs.append({
+                "repo_slug": repo_slug,
+                "number": pr["number"],
+                "title": pr.get("title"),
+                "branch": pr.get("headRefName"),
+            })
             continue
         if pr_is_already_handled(pr):
-            state["skipped_handled_prs"].append({
+            skipped_handled.append({
+                "repo_slug": repo_slug,
                 "number": pr["number"],
                 "head_sha": pr.get("headRefOid"),
                 "labels": [l["name"] for l in (pr.get("labels") or [])],
             })
             continue
         if not pr.get("isDraft"):
+            changed_files = [
+                str(f.get("path"))
+                for f in (pr.get("files") or [])[:25]
+                if isinstance(f, dict) and f.get("path")
+            ]
             unhandled_prs.append({
                 "kind": "existing_pr",
+                "repo_slug": repo_slug,
+                "repo_path": repo_path,
                 "pr_number": pr["number"],
                 "pr_url": pr.get("url"),
                 "branch": pr.get("headRefName"),
                 "head_sha": pr.get("headRefOid"),
                 "title": pr.get("title"),
+                "changed_files": changed_files,
                 "merge_state": pr.get("mergeStateStatus"),
                 "review_decision": pr.get("reviewDecision"),
             })
 
-    # 2. Deterministic approved-feed outdated scan (72h original upstream publish cutoff, skipping blocked/ignored versions)
     outdated_candidates: list[dict[str, Any]] = []
-    if (repo_dir / "pyproject.toml").exists() and (repo_dir / "uv.lock").exists():
-        res = run(
-            ["uv", "lock", "--upgrade", "--dry-run", "--exclude-newer", cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")],
-            cwd=repo_dir,
-            timeout=180,
-        )
-        for line in (res.stderr + "\n" + res.stdout).splitlines():
-            m = re.search(r"Updated\s+([A-Za-z0-9_.-]+)\s+v?([^\s]+)\s+->\s+v?([^\s]+)", line)
-            if not m:
-                continue
-            pkg, old_v, new_v = m.group(1), m.group(2), m.group(3)
-            if f"deps/{pkg}-{new_v}" in closed_skip_refs:
-                continue
-            pub = pypi_release_time(pkg, new_v)
-            if pub is not None and pub > cutoff:
-                continue
-            outdated_candidates.append({
-                "kind": "uv_package",
-                "package": pkg,
-                "old_version": old_v,
-                "new_version": new_v,
-                "published_at_utc": pub.isoformat() if pub else None,
-                "is_major": is_major_bump(old_v, new_v),
-            })
-            if len(outdated_candidates) >= 15:
-                break
-    elif (repo_dir / "package.json").exists() and (repo_dir / "package-lock.json").exists():
-        res = run(["npm", "outdated", "--json"], cwd=repo_dir, timeout=180)
-        if res.stdout.strip():
-            try:
-                outdated = json.loads(res.stdout)
-            except json.JSONDecodeError:
-                outdated = {}
-            for pkg, info in sorted(outdated.items()):
-                cur_v = str(info.get("current") or "")
-                want_v = str(info.get("wanted") or info.get("latest") or "")
-                if not cur_v or not want_v or cur_v == want_v:
+    for pdir in find_project_subdirs(repo_dir):
+        rel_sub = "" if pdir == repo_dir else str(pdir.relative_to(repo_dir))
+        if (pdir / "pyproject.toml").exists() and (pdir / "uv.lock").exists():
+            res = run(
+                ["uv", "lock", "--upgrade", "--dry-run", "--exclude-newer", cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")],
+                cwd=pdir,
+                timeout=180,
+            )
+            for line in (res.stderr + "\n" + res.stdout).splitlines():
+                m = re.search(r"Updated\s+([A-Za-z0-9_.-]+)\s+v?([^\s]+)\s+->\s+v?([^\s]+)", line)
+                if not m:
                     continue
-                if f"deps/{pkg.replace('/', '-')}-{want_v}" in closed_skip_refs:
+                pkg, old_v, new_v = m.group(1), m.group(2), m.group(3)
+                if f"deps/{pkg}-{new_v}" in closed_skip_refs:
                     continue
-                pub = npm_release_time(pkg, want_v)
+                pub = pypi_release_time(pkg, new_v)
                 if pub is not None and pub > cutoff:
                     continue
                 outdated_candidates.append({
-                    "kind": "npm_package",
+                    "kind": "uv_package",
+                    "repo_slug": repo_slug,
+                    "repo_path": repo_path,
+                    "project_subdir": rel_sub,
                     "package": pkg,
-                    "old_version": cur_v,
-                    "new_version": want_v,
+                    "old_version": old_v,
+                    "new_version": new_v,
                     "published_at_utc": pub.isoformat() if pub else None,
-                    "is_major": is_major_bump(cur_v, want_v),
+                    "is_major": is_major_bump(old_v, new_v),
                 })
                 if len(outdated_candidates) >= 15:
                     break
+        if (pdir / "package.json").exists() and (pdir / "package-lock.json").exists():
+            res = run(["npm", "outdated", "--json"], cwd=pdir, timeout=180)
+            if res.stdout.strip():
+                try:
+                    outdated = json.loads(res.stdout)
+                except json.JSONDecodeError:
+                    outdated = {}
+                for pkg, info in sorted(outdated.items()):
+                    cur_v = str(info.get("current") or "")
+                    want_v = str(info.get("wanted") or info.get("latest") or "")
+                    if not cur_v or not want_v or cur_v == want_v:
+                        continue
+                    if f"deps/{pkg.replace('/', '-')}-{want_v}" in closed_skip_refs:
+                        continue
+                    pub = npm_release_time(pkg, want_v)
+                    if pub is not None and pub > cutoff:
+                        continue
+                    outdated_candidates.append({
+                        "kind": "npm_package",
+                        "repo_slug": repo_slug,
+                        "repo_path": repo_path,
+                        "project_subdir": rel_sub,
+                        "package": pkg,
+                        "old_version": cur_v,
+                        "new_version": want_v,
+                        "published_at_utc": pub.isoformat() if pub else None,
+                        "is_major": is_major_bump(cur_v, want_v),
+                    })
+                    if len(outdated_candidates) >= 15:
+                        break
+    return skipped_handled, unhandled_prs, other_open_prs, outdated_candidates, closed_skip_refs
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    workspace_root = Path(args.repo).resolve()
+    ensure_ai_excluded(workspace_root)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=args.cooldown_hours)
+    targets = discover_repo_targets(workspace_root, explicit_slug=args.repo_slug)
+    multi_repo = len(targets) > 1 or (workspace_root / ".ai" / "goal_workspace_manifest.json").exists()
+
+    all_skipped_handled: list[dict[str, Any]] = []
+    all_unhandled_prs: list[dict[str, Any]] = []
+    all_other_open_prs: list[dict[str, Any]] = []
+    all_outdated: list[dict[str, Any]] = []
+    all_closed_refs: set[str] = set()
+
+    for t in targets:
+        sk, un, ot, od, cl = scan_repo_candidates(
+            Path(t["repo_dir"]), t["repo_slug"], t["repo_path"], cutoff
+        )
+        all_skipped_handled.extend(sk)
+        all_unhandled_prs.extend(un)
+        all_other_open_prs.extend(ot)
+        all_outdated.extend(od)
+        all_closed_refs.update(cl)
+
+    primary_slug = targets[0]["repo_slug"] if len(targets) == 1 else ""
+    primary_dir = targets[0]["repo_dir"] if len(targets) == 1 else str(workspace_root)
+
+    state: dict[str, Any] = {
+        "checked_at_utc": now.isoformat(),
+        "cooldown_hours": args.cooldown_hours,
+        "cooldown_cutoff_utc": cutoff.isoformat(),
+        "workspace_root": str(workspace_root),
+        "multi_repo": multi_repo,
+        "targets": targets,
+        "repo_dir": primary_dir,
+        "repo_slug": primary_slug,
+        "project_subdir": "",
+        "skipped_handled_prs": all_skipped_handled,
+        "candidate": None,
+    }
 
     snapshot = {
         "checked_at_utc": state["checked_at_utc"],
         "cooldown_cutoff_utc": state["cooldown_cutoff_utc"],
-        "repo_slug": repo_slug,
-        "has_pyproject": (repo_dir / "pyproject.toml").exists(),
-        "has_package_json": (repo_dir / "package.json").exists(),
-        "skipped_handled_prs": state["skipped_handled_prs"],
-        "skipped_closed_refs": sorted(closed_skip_refs),
-        "other_open_prs": other_open_prs[:20],
-        "unhandled_dependency_prs": unhandled_prs,
-        "eligible_outdated_packages": outdated_candidates,
+        "multi_repo": multi_repo,
+        "repositories": [t["repo_slug"] for t in targets],
+        "repo_slug": primary_slug,
+        "has_pyproject": any((Path(t["repo_dir"]) / "pyproject.toml").exists() for t in targets),
+        "has_package_json": any((Path(t["repo_dir"]) / "package.json").exists() for t in targets),
+        "skipped_handled_prs": all_skipped_handled,
+        "skipped_closed_refs": sorted(all_closed_refs),
+        "other_open_prs": all_other_open_prs[:25],
+        "unhandled_dependency_prs": all_unhandled_prs,
+        "eligible_outdated_packages": all_outdated[:30],
     }
     if args.snapshot:
         save_json(Path(args.snapshot), snapshot)
     save_json(Path(args.state), state)
 
-    if not unhandled_prs and not outdated_candidates:
+    if not all_unhandled_prs and not all_outdated:
         return emit("no_action")
     return emit("candidates_ready")
 
@@ -342,6 +442,29 @@ def cmd_check_triage(args: argparse.Namespace) -> int:
         state["triage_error"] = "missing valid candidate object in triage.json"
         save_json(state_path, state)
         return emit("blocked")
+    # Resolve selected repo_dir / repo_slug for multi-repo workspaces
+    ws_root = Path(state.get("workspace_root") or state.get("repo_dir") or ".").resolve()
+    cand_slug = str(cand.get("repo_slug") or "").strip()
+    cand_path = str(cand.get("repo_path") or "").strip()
+    targets = state.get("targets") or []
+    matched = None
+    for t in targets:
+        if cand_slug and t.get("repo_slug") == cand_slug:
+            matched = t
+            break
+        if cand_path and t.get("repo_path") == cand_path:
+            matched = t
+            break
+    if matched:
+        state["repo_dir"] = matched["repo_dir"]
+        state["repo_slug"] = matched["repo_slug"]
+    elif cand_path:
+        state["repo_dir"] = str((ws_root / cand_path).resolve())
+        if cand_slug:
+            state["repo_slug"] = cand_slug
+    elif cand_slug:
+        state["repo_slug"] = cand_slug
+    state["project_subdir"] = str(cand.get("project_subdir") or "").strip()
     state["candidate"] = cand
     state["triage"] = {
         "route": route,
@@ -355,6 +478,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
     repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    subdir = str(state.get("project_subdir") or "").strip()
+    pdir = (repo_dir / subdir).resolve() if subdir else repo_dir
     cand = state.get("candidate") or {}
     kind = cand.get("kind")
 
@@ -385,7 +510,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
         run(["git", "checkout", "-B", branch], cwd=repo_dir)
         r = run(
             ["uv", "lock", "--upgrade-package", pkg, "--exclude-newer", cutoff],
-            cwd=repo_dir,
+            cwd=pdir,
             timeout=240,
         )
         if r.returncode != 0:
@@ -398,7 +523,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
         new_v = cand["new_version"]
         branch = f"deps/{pkg.replace('/', '-')}-{new_v}"
         run(["git", "checkout", "-B", branch], cwd=repo_dir)
-        r = run(["npm", "install", f"{pkg}@{new_v}", "--package-lock-only"], cwd=repo_dir, timeout=240)
+        r = run(["npm", "install", f"{pkg}@{new_v}", "--package-lock-only"], cwd=pdir, timeout=240)
         if r.returncode != 0:
             state["apply_error"] = r.stderr[-1000:]
             save_json(state_path, state)
@@ -418,16 +543,17 @@ def cmd_apply(args: argparse.Namespace) -> int:
     return emit("applied")
 
 
-def run_repo_tests(repo_dir: Path) -> tuple[bool, str]:
+def run_repo_tests(repo_dir: Path, subdir: str = "") -> tuple[bool, str]:
+    pdir = (repo_dir / subdir).resolve() if subdir else repo_dir
     custom_cmd = os.environ.get("DEP_MAINT_TEST_CMD", "").strip()
     if custom_cmd:
-        r = run(["sh", "-c", custom_cmd], cwd=repo_dir, timeout=600)
+        r = run(["sh", "-c", custom_cmd], cwd=pdir, timeout=600)
         return r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
-    if (repo_dir / "pyproject.toml").exists():
-        r = run(["uv", "run", "--frozen", "pytest"], cwd=repo_dir, timeout=600)
+    if (pdir / "pyproject.toml").exists():
+        r = run(["uv", "run", "--frozen", "pytest"], cwd=pdir, timeout=600)
         return r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
-    if (repo_dir / "package.json").exists():
-        r = run(["npm", "test"], cwd=repo_dir, timeout=600)
+    if (pdir / "package.json").exists():
+        r = run(["npm", "test"], cwd=pdir, timeout=600)
         return r.returncode == 0, (r.stdout + "\n" + r.stderr)[-2000:]
     return True, "no test suite detected"
 
@@ -436,12 +562,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
     repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    subdir = str(state.get("project_subdir") or "").strip()
     violations = check_lockfile_portability(repo_dir)
     if violations:
         state["portability_violations"] = violations
         save_json(state_path, state)
         return emit("fail")
-    ok, output = run_repo_tests(repo_dir)
+    ok, output = run_repo_tests(repo_dir, subdir=subdir)
     state["check_passed"] = ok
     state["check_output_tail"] = output
     save_json(state_path, state)
@@ -452,13 +579,14 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
     repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    subdir = str(state.get("project_subdir") or "").strip()
     wt = repo_dir / ".ai" / "_baseline_wt"
     run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_dir)
     r = run(["git", "worktree", "add", "--detach", str(wt), "origin/main"], cwd=repo_dir)
     if r.returncode != 0:
         return emit("new_regression")
     try:
-        base_ok, base_out = run_repo_tests(wt)
+        base_ok, base_out = run_repo_tests(wt, subdir=subdir)
     finally:
         run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_dir)
     state["baseline_passed"] = base_ok
@@ -528,12 +656,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return emit("blocked")
 
     repo_dir = Path(state.get("repo_dir") or ".").resolve()
+    subdir = str(state.get("project_subdir") or "").strip()
     violations = check_lockfile_portability(repo_dir)
     if violations:
         state["verify_portability_violations"] = violations
         save_json(state_path, state)
         return emit("blocked")
-    ok, output = run_repo_tests(repo_dir)
+    ok, output = run_repo_tests(repo_dir, subdir=subdir)
     state["verify_passed"] = ok
     state["verify_output_tail"] = output
     save_json(state_path, state)
@@ -541,8 +670,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def write_delivery_manifest(repo_dir: Path, state: dict[str, Any], outcome: str) -> None:
-    """Write/merge `.ai/goal_delivery_manifest.json` required by Resolve `delivery_mode=actor`."""
-    manifest_path = repo_dir / ".ai" / "goal_delivery_manifest.json"
+    """Write/merge `.ai/goal_delivery_manifest.json` at workspace_root (required by Resolve `delivery_mode=actor`)."""
+    ws_root = Path(state.get("workspace_root") or repo_dir).resolve()
+    manifest_path = ws_root / ".ai" / "goal_delivery_manifest.json"
     existing = load_json(manifest_path)
     cand = state.get("candidate") or {}
     payload: dict[str, Any] = {
@@ -557,6 +687,7 @@ def write_delivery_manifest(repo_dir: Path, state: dict[str, Any], outcome: str)
         "triage": state.get("triage"),
         "skipped_handled_prs": state.get("skipped_handled_prs") or [],
         "ci_passed": state.get("ci_passed"),
+        "ci_check_summary": state.get("ci_check_summary"),
         "merged": state.get("merged"),
         "decision": state.get("decision"),
         "ready_pr_reason": state.get("ready_pr_reason"),
@@ -572,29 +703,29 @@ def write_delivery_manifest(repo_dir: Path, state: dict[str, Any], outcome: str)
     manifest_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def check_pr_ci(repo_slug: str, pr_num: int, head_sha: str) -> tuple[bool, str]:
-    """Check PR CI via `gh pr checks --watch`, falling back to REST check-runs/status if GraphQL statusCheckRollup is unavailable."""
+def check_pr_ci(repo_slug: str, pr_num: int, fallback_sha: str) -> tuple[bool, str]:
+    """Check PR CI via `gh pr checks --watch`, falling back to REST check-runs/status on the PR's actual head SHA."""
     watch = run(["gh", "pr", "checks", str(pr_num), "-R", repo_slug, "--watch"], timeout=600)
     out = (watch.stdout + "\n" + watch.stderr).strip()
     if watch.returncode == 0:
         return True, out
     lower = out.lower()
-    if not any(k in lower for k in ("resource not accessible by integration", "no checks reported", "statuscheckrollup")):
+    if not any(k in lower for k in ("resource not accessible by integration", "no checks reported", "statuscheckrollup", "not accessible")):
         return False, out
 
-    # REST fallback using standard App checks:read + statuses:read
-    sha = head_sha
-    if not sha:
-        pr_info = run(["gh", "api", f"repos/{repo_slug}/pulls/{pr_num}"])
-        if pr_info.returncode == 0 and pr_info.stdout.strip():
-            try:
-                sha = str(json.loads(pr_info.stdout).get("head", {}).get("sha") or "")
-            except json.JSONDecodeError:
-                sha = ""
+    # Always resolve the PR's actual head SHA via REST so we never inspect a different branch's commit
+    sha = ""
+    pr_info = run(["gh", "api", f"repos/{repo_slug}/pulls/{pr_num}"])
+    if pr_info.returncode == 0 and pr_info.stdout.strip():
+        try:
+            sha = str(json.loads(pr_info.stdout).get("head", {}).get("sha") or "")
+        except json.JSONDecodeError:
+            sha = ""
+    sha = sha or fallback_sha
     if not sha:
         return False, out
 
-    details: list[str] = [f"gh pr checks fallback for {sha[:12]}:"]
+    details: list[str] = [f"REST CI fallback for PR #{pr_num} head {sha[:12]}:"]
     cr = run(["gh", "api", f"repos/{repo_slug}/commits/{sha}/check-runs"])
     if cr.returncode == 0 and cr.stdout.strip():
         try:
