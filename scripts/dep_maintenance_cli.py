@@ -704,16 +704,10 @@ def write_delivery_manifest(repo_dir: Path, state: dict[str, Any], outcome: str)
 
 
 def check_pr_ci(repo_slug: str, pr_num: int, fallback_sha: str) -> tuple[bool, str]:
-    """Check PR CI via `gh pr checks --watch`, falling back to REST check-runs/status on the PR's actual head SHA."""
-    watch = run(["gh", "pr", "checks", str(pr_num), "-R", repo_slug, "--watch"], timeout=600)
-    out = (watch.stdout + "\n" + watch.stderr).strip()
-    if watch.returncode == 0:
-        return True, out
-    lower = out.lower()
-    if not any(k in lower for k in ("resource not accessible by integration", "no checks reported", "statuscheckrollup", "not accessible")):
-        return False, out
+    """Check PR CI via direct REST check-runs + combined status (broker-safe; avoids `gh pr checks --watch`)."""
+    import time
 
-    # Always resolve the PR's actual head SHA via REST so we never inspect a different branch's commit
+    # Always resolve the PR's actual head SHA via REST so we inspect the PR head itself
     sha = ""
     pr_info = run(["gh", "api", f"repos/{repo_slug}/pulls/{pr_num}"])
     if pr_info.returncode == 0 and pr_info.stdout.strip():
@@ -723,34 +717,59 @@ def check_pr_ci(repo_slug: str, pr_num: int, fallback_sha: str) -> tuple[bool, s
             sha = ""
     sha = sha or fallback_sha
     if not sha:
-        return False, out
+        return False, f"Could not determine head SHA for PR #{pr_num}: {(pr_info.stdout + pr_info.stderr)[:400]}"
 
-    details: list[str] = [f"REST CI fallback for PR #{pr_num} head {sha[:12]}:"]
-    cr = run(["gh", "api", f"repos/{repo_slug}/commits/{sha}/check-runs"])
-    if cr.returncode == 0 and cr.stdout.strip():
-        try:
-            runs = json.loads(cr.stdout).get("check_runs") or []
-            bad = [
-                f"{r.get('name')}:{r.get('status')}/{r.get('conclusion')}"
-                for r in runs
-                if r.get("status") != "completed" or r.get("conclusion") not in ("success", "neutral", "skipped")
-            ]
-            details.append(f"check_runs={len(runs)} bad={bad}")
-            if bad:
-                return False, "\n".join(details)
-        except json.JSONDecodeError:
-            pass
-    st = run(["gh", "api", f"repos/{repo_slug}/commits/{sha}/status"])
-    if st.returncode == 0 and st.stdout.strip():
-        try:
-            st_obj = json.loads(st.stdout)
-            st_state = str(st_obj.get("state") or "")
-            details.append(f"combined_status={st_state} total={st_obj.get('total_count')}")
-            if st_state in ("failure", "error"):
-                return False, "\n".join(details)
-        except json.JSONDecodeError:
-            pass
-    return True, "\n".join(details)
+    deadline = time.monotonic() + 300.0
+    last_summary = ""
+    while True:
+        details: list[str] = [f"REST CI check for PR #{pr_num} head {sha[:12]}:"]
+        pending = False
+        failed = False
+
+        cr = run(["gh", "api", f"repos/{repo_slug}/commits/{sha}/check-runs"])
+        if cr.returncode == 0 and cr.stdout.strip():
+            try:
+                runs = json.loads(cr.stdout).get("check_runs") or []
+                in_prog = [r.get("name") for r in runs if r.get("status") != "completed"]
+                bad = [
+                    f"{r.get('name')}:{r.get('conclusion')}"
+                    for r in runs
+                    if r.get("status") == "completed" and r.get("conclusion") not in ("success", "neutral", "skipped")
+                ]
+                details.append(f"check_runs={len(runs)} in_progress={in_prog} bad={bad}")
+                if bad:
+                    failed = True
+                elif in_prog:
+                    pending = True
+            except json.JSONDecodeError:
+                details.append("check_runs=parse_error")
+        else:
+            details.append(f"check_runs_err={cr.returncode}:{(cr.stderr or cr.stdout).strip()[:200]}")
+
+        st = run(["gh", "api", f"repos/{repo_slug}/commits/{sha}/status"])
+        if st.returncode == 0 and st.stdout.strip():
+            try:
+                st_obj = json.loads(st.stdout)
+                st_state = str(st_obj.get("state") or "")
+                st_total = int(st_obj.get("total_count") or 0)
+                details.append(f"combined_status={st_state} total={st_total}")
+                if st_state in ("failure", "error"):
+                    failed = True
+                elif st_state == "pending" and st_total > 0:
+                    pending = True
+            except json.JSONDecodeError:
+                details.append("status=parse_error")
+        else:
+            details.append(f"status_err={st.returncode}:{(st.stderr or st.stdout).strip()[:200]}")
+
+        last_summary = " | ".join(details)
+        if failed:
+            return False, last_summary
+        if not pending:
+            return True, last_summary
+        if time.monotonic() >= deadline:
+            return False, last_summary + " (timed out waiting for pending checks)"
+        time.sleep(10)
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
