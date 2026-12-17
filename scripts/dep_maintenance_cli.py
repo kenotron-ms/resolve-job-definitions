@@ -360,13 +360,23 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
     if kind == "existing_pr":
         branch = cand.get("branch")
+        pr_num = cand.get("pr_number")
         if not branch:
+            state["apply_error"] = "existing_pr missing branch"
+            save_json(state_path, state)
             return emit("fail")
         r = run(["git", "fetch", "origin", branch], cwd=repo_dir)
+        if r.returncode == 0:
+            r = run(["git", "checkout", "-B", branch, f"origin/{branch}"], cwd=repo_dir)
+        if r.returncode != 0 and pr_num:
+            r = run(["git", "fetch", "origin", f"pull/{pr_num}/head:{branch}"], cwd=repo_dir)
+            if r.returncode == 0:
+                r = run(["git", "checkout", branch], cwd=repo_dir)
+        if r.returncode != 0 and pr_num:
+            r = run(["gh", "pr", "checkout", str(pr_num)], cwd=repo_dir)
         if r.returncode != 0:
-            return emit("fail")
-        r = run(["git", "checkout", "-B", branch, f"origin/{branch}"], cwd=repo_dir)
-        if r.returncode != 0:
+            state["apply_error"] = (r.stdout + "\n" + r.stderr)[-1000:]
+            save_json(state_path, state)
             return emit("fail")
     elif kind == "uv_package":
         pkg = cand["package"]
@@ -530,6 +540,38 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return emit("pass" if ok else "blocked")
 
 
+def write_delivery_manifest(repo_dir: Path, state: dict[str, Any], outcome: str) -> None:
+    """Write/merge `.ai/goal_delivery_manifest.json` required by Resolve `delivery_mode=actor`."""
+    manifest_path = repo_dir / ".ai" / "goal_delivery_manifest.json"
+    existing = load_json(manifest_path)
+    cand = state.get("candidate") or {}
+    payload: dict[str, Any] = {
+        **existing,
+        "schema_version": 1,
+        "pipeline": "dep_maintenance.dot",
+        "outcome": outcome,
+        "repository": state.get("repo_slug") or existing.get("repository") or "",
+        "checked_at_utc": state.get("checked_at_utc"),
+        "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+        "candidate": cand or None,
+        "triage": state.get("triage"),
+        "skipped_handled_prs": state.get("skipped_handled_prs") or [],
+        "ci_passed": state.get("ci_passed"),
+        "merged": state.get("merged"),
+        "decision": state.get("decision"),
+        "ready_pr_reason": state.get("ready_pr_reason"),
+        "error": (
+            state.get("merge_error")
+            or state.get("publish_error")
+            or state.get("triage_error")
+            or state.get("apply_error")
+            or None
+        ),
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
@@ -541,16 +583,26 @@ def cmd_publish(args: argparse.Namespace) -> int:
     ensure_ai_excluded(repo_dir)
     run(["git", "add", "-u"], cwd=repo_dir)
     staged = run(["git", "diff", "--cached", "--quiet"], cwd=repo_dir)
+    made_commit = False
     if staged.returncode != 0:
         title = cand.get("title") or f"chore(deps): update {cand.get('package', 'dependency')} to {cand.get('new_version', '')}".strip()
         run(["git", "commit", "-m", title], cwd=repo_dir)
+        made_commit = True
 
     branch = cand.get("branch") or run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir).stdout.strip()
-    push = run(["git", "push", "-u", "origin", branch], cwd=repo_dir)
-    if push.returncode != 0:
-        state["publish_error"] = push.stderr[-1000:]
-        save_json(state_path, state)
-        return emit("ci_fail")
+    head_sha = run(["git", "rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+    existing_pr_unchanged = (
+        cand.get("kind") == "existing_pr"
+        and not made_commit
+        and bool(cand.get("head_sha"))
+        and head_sha == cand.get("head_sha")
+    )
+    if not existing_pr_unchanged:
+        push = run(["git", "push", "-u", "origin", branch], cwd=repo_dir)
+        if push.returncode != 0:
+            state["publish_error"] = push.stderr[-1000:]
+            save_json(state_path, state)
+            return emit("ci_fail")
 
     pr_num = cand.get("pr_number")
     if not pr_num and repo_slug:
@@ -588,15 +640,19 @@ def cmd_publish(args: argparse.Namespace) -> int:
 def cmd_merge_or_label(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
     repo_slug = state.get("repo_slug") or ""
     pr_num = (state.get("candidate") or {}).get("pr_number")
     if not repo_slug or not pr_num:
+        write_delivery_manifest(repo_dir, state, "BLOCKED")
         return emit("blocked")
 
     m = run(["gh", "pr", "merge", str(pr_num), "-R", repo_slug, "--squash", "--delete-branch"])
     if m.returncode == 0:
         state["merged"] = True
+        state["terminal_outcome"] = "MERGED"
         save_json(state_path, state)
+        write_delivery_manifest(repo_dir, state, "MERGED")
         return emit("merged")
 
     err = (m.stderr + "\n" + m.stdout).lower()
@@ -604,18 +660,23 @@ def cmd_merge_or_label(args: argparse.Namespace) -> int:
         # Label once as ready-to-merge + resolve:handled so future runs skip it cleanly
         run(["gh", "pr", "edit", str(pr_num), "-R", repo_slug, "--add-label", "ready-to-merge,resolve:handled"])
         state["merged"] = False
+        state["terminal_outcome"] = "READY_PR"
         state["ready_pr_reason"] = m.stderr.strip()[:400]
         save_json(state_path, state)
+        write_delivery_manifest(repo_dir, state, "READY_PR")
         return emit("ready_pr")
 
     state["merge_error"] = m.stderr.strip()[:400]
+    state["terminal_outcome"] = "BLOCKED"
     save_json(state_path, state)
+    write_delivery_manifest(repo_dir, state, "BLOCKED")
     return emit("blocked")
 
 
 def cmd_close_ignored(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
     repo_slug = state.get("repo_slug") or ""
     pr_num = (state.get("candidate") or {}).get("pr_number")
     reason = (state.get("decision") or {}).get("reason") or "Declined after compatibility verification."
@@ -624,12 +685,14 @@ def cmd_close_ignored(args: argparse.Namespace) -> int:
         run(["gh", "pr", "close", str(pr_num), "-R", repo_slug, "-c", f"Closing dependency PR: {reason}"])
     state["terminal_outcome"] = "IGNORED"
     save_json(state_path, state)
+    write_delivery_manifest(repo_dir, state, "IGNORED")
     return emit("ignored")
 
 
 def cmd_record(args: argparse.Namespace) -> int:
     state_path = Path(args.state)
     state = load_json(state_path)
+    repo_dir = Path(state.get("repo_dir") or ".").resolve()
     if args.outcome == "BLOCKED":
         repo_slug = state.get("repo_slug") or ""
         pr_num = (state.get("candidate") or {}).get("pr_number")
@@ -638,6 +701,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     state["terminal_outcome"] = args.outcome
     state["recorded_at_utc"] = datetime.now(timezone.utc).isoformat()
     save_json(state_path, state)
+    write_delivery_manifest(repo_dir, state, args.outcome)
     return emit(args.outcome.lower())
 
 
