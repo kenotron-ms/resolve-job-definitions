@@ -15,7 +15,7 @@ job:
     registry: approved
     lock_project: the repository
   params:
-    pipeline: goal
+    pipeline: git+https://github.com/kenotron-ms/resolve-job-definitions@035c83ef0ed05d79895ee01f3878e7aa9182d5f8#subdirectory=pipelines/dep_maintenance.dot
     delivery_mode: handback
     repo_url: https://github.com/microsoft/amplifier-core
     goal_condition: |
